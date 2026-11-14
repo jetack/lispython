@@ -57,14 +57,20 @@ FRAGMENTS = [
 # others alone rarely holds across lines.
 OPENERS = ['f"', 'f"""', 't"', "{", '\\"', "x="]
 # Whole shapes whose reading hangs on text far past where lexing goes on, or
-# changes tokens a checkpoint holds: a debug field across lines, a string
-# after a conversion's "!" spanning lines, escaped strings in a field closed
-# by a bare quote well after a field on a later line.
+# changes tokens a checkpoint holds: a debug field across lines (one whose
+# "=" drops every checkpoint), a string after a conversion's "!" spanning
+# lines (triple-quoted, its close at a line start), escaped strings in a
+# field closed by a bare quote well after a field on a later line, and a
+# literal in a field closing on a later line right before a comma, which
+# reads the state the close leaves on top.
 SHAPES = [
     'f"{x=\n   }"',
+    'f"{x=\n}"',
     'f"{x!"ab\n{y}cd\n" z}"',
+    'f"{x!"""ab\n{y}cd\n""" z}"',
     'f"{\\"a\nb{y}\ncccccccccccc" + 1}"',
     'f"{f\\"a\nb{y}\ncccccccccccc" + 1}"',
+    'f"{(f"""{1\n}\n""", x)}"',
 ]
 SEEDS = 4
 SAME_TEXT_RATE = 0.5
@@ -200,7 +206,7 @@ def edit_and_compare(seed, steps):
         if rng.random() < SAME_TEXT_RATE:
             # The same text at another caret, early on some line.
             starts = parser._line_starts(text)[:-1]
-            compare(text, min(rng.choice(starts) + rng.randint(1, 3), len(text)))
+            compare(text, min(rng.choice(starts) + rng.randint(0, 3), len(text)))
     return resumed
 
 
@@ -297,3 +303,58 @@ def test_a_reading_at_an_earlier_caret_keeps_the_later_one(cleared):
     text += "n"
     reading = parser._caret_reading(text, len(text))
     assert reading.start >= len(body) - len("(def f499 [x] (print x))\n")
+
+
+def compare_after(base, base_offset, text, offset):
+    """Read base at base_offset from scratch, then text at offset through
+    the store; assert it equals a reading from scratch and that it resumed
+    a checkpoint, so the case is the store's."""
+    parser._clear_caret_caches()
+    parser._caret_reading(base, base_offset)
+    assert compare(text, offset)
+
+
+def test_a_state_a_pop_leaves_on_top_is_saved_anew(cleared):
+    # Defect: a checkpoint right after a step that closed a literal shares
+    # the saved copy of the field the close left on top, taken before the
+    # close set that field's previous token, so a resumed reading reads the
+    # comma after the literal as a symbol.
+    text = 'f"{(f"""{1\n}\n""", x)}"\n(a)'
+    compare_after(text, len(text), text + " (b)", len(text) + 4)
+
+
+def test_a_triple_quote_held_by_the_caret_after_a_bang(cleared):
+    # Defect: a string after a conversion's "!" is compared with the stop at
+    # its last closing quote, past what a triple-quoted one's scan read, so
+    # a checkpoint after the refusal is resumed for a caret inside that
+    # closing quote, where the string holds the caret and is never emitted.
+    text = 'f"{x!"""ab\n{y}cd\n""" z}"\n(a)'
+    closing = text.index('\n"""') + 1
+    # No checkpoint after the refusal is usable there.
+    parser._caret_reading(text, len(text))
+    compare(text, closing + 2)
+
+
+def test_a_debug_field_dropping_every_checkpoint(cleared):
+    # Defect: a debug field's "=" drops every checkpoint of the reading,
+    # the one it resumed included, and storing that reading then fails.
+    text = 'f"{x=\n}"' + " " * 20
+    parser._caret_reading(text, 6)
+    compare(text, len(text))
+
+
+def test_recovering_past_many_errors_copies_only_new_fields(
+    cleared, monkeypatch, time_bound
+):
+    # Defect: each lexer error copies the whole stack kept, so n errors
+    # inside literals n deep cost time quadratic in n. Twice the errors
+    # must copy about twice as much, never four times.
+    copied = copied_size(monkeypatch)
+    sizes = []
+    for n in (200, 400):
+        parser._clear_caret_caches()
+        copied[0] = 0
+        text = 'f"{' * n + "{!}" * n
+        parser._recovered_lexer(text, len(text))
+        sizes.append(copied[0])
+    assert sizes[1] < 3 * sizes[0], sizes

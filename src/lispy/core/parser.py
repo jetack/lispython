@@ -534,6 +534,9 @@ class _Lexer:
         self._saved_states = []
         self._saved_copies = {}
         self._low = 0
+        # The least stack depth any loop top has had since the last recovery
+        # (_recover): the fields below it then are taken apart already.
+        self._fresh = 0
         # The furthest offset of src any step so far read (_read): the state
         # at a loop top depends on src only up to it (_usable_checkpoint).
         self.reach = 0
@@ -564,10 +567,13 @@ class _Lexer:
 
     def run(self):
         while not self.done:
+            depth = len(self.stack)
+            if depth < self._low:
+                self._low = depth
+            if depth < self._fresh:
+                self._fresh = depth
             if self.pos >= self._next_checkpoint:
                 self._checkpoint()
-            if len(self.stack) < self._low:
-                self._low = len(self.stack)
             top = self.stack[-1] if self.stack else None
             if top is None or (isinstance(top, _FieldState) and not top.spec):
                 self._token(top)
@@ -586,20 +592,21 @@ class _Lexer:
 
         A step changes only the state on top of the stack when it starts, or
         the one a pop in it leaves on top, and pushes only where it popped
-        nothing (or _recover replaces the stack, which resets this), so a
-        state below the top of every loop top since the last checkpoint is
-        unchanged since: its saved copy is shared, and only the states from
-        there up are copied, so a line costs what changed on it, never the
-        whole depth. They are copied with their fields' field-start records
-        in one deepcopy, whose memo maps each state below them to its saved
-        copy (a field's literal), so a field's record that is the very dict
-        its token carries stays that dict in the copy, and one a recovery
-        took apart (_recover's deepcopy) stays apart."""
+        nothing (_recover, which changes fields lower down, lowers _low to
+        them). _low takes in every loop top since the last checkpoint, this
+        one included (run folds it in first), so a state below the top of
+        each of them is unchanged since: its saved copy is shared, and only
+        the states from there up are copied, so a line costs what changed
+        on it, never the whole depth. They are copied with their fields'
+        field-start records in one deepcopy, whose memo maps each state
+        below them to its saved copy (a field's literal), so a field's
+        record that is the very dict its token carries stays that dict in
+        the copy, and one a recovery took apart (_recover) stays apart."""
         pos = self.pos
         self._read(pos)
         stack = self.stack
         nodes = self._saved_nodes
-        kept = max(0, min(self._low - 1, len(nodes), len(stack)))
+        kept = max(0, min(self._low - 1, len(nodes)))
         for state in self._saved_states[kept:]:
             del self._saved_copies[id(state)]
         del nodes[kept:]
@@ -704,7 +711,7 @@ class _Lexer:
         starts = self.line_starts
         start = starts[error.lineno - 1] + error.offset - 1
         end = starts[error.end_lineno - 1] + error.end_offset - 1
-        stack = list(self.stack)
+        stack = self.stack
         while stack and isinstance(stack[-1], _FieldState):
             stack.pop()
         # A bare " refusing the escaped literal itself is placed at its
@@ -717,11 +724,18 @@ class _Lexer:
             stack.pop()
             while stack and isinstance(stack[-1], _FieldState):
                 stack.pop()
-        # One deepcopy, so a field's literal stays the literal on the stack;
-        # it also takes each field's record apart from its field-start
-        # token's, as every resumed pass has.
-        self.stack = copy.deepcopy(stack)
-        self._low = 0  # no saved copy is of these states
+        # Each kept field's record is taken apart from its field-start
+        # token's: the token keeps the dict as it was, and the field fills a
+        # copy (its "end"). The fields below every loop top's since the last
+        # recovery were taken apart then and never popped, so only those
+        # from there up are copied: k errors cost no k copies of the stack.
+        fresh = min(self._fresh, len(stack))
+        for state in stack[fresh:]:
+            if isinstance(state, _FieldState):
+                state.record = copy.deepcopy(state.record)
+        self._fresh = len(stack)
+        # The fields from there up changed: no saved copy of them is kept.
+        self._low = min(self._low, fresh + 1)
         self.tokens[-1] = [
             error.msg,
             "recovered",
@@ -895,7 +909,10 @@ class _Lexer:
         quote = quote_text.replace("\\", "")
         if kind == "string":
             [piece, stop, at] = scan_string_body(src, body, quote_text, raw, kind)
-            self._read(at + 1)
+            # Through the closing quote, which the stop is compared with even
+            # where lexing goes on before it (a string after a conversion's
+            # "!" is refused at its opening, and the reading resumes there).
+            self._read(at + len(quote_text) if stop == "quote" else at + 1)
             closed = at + len(quote_text) - 1 if stop == "quote" else len(src)
             if self._past_stop(closed):
                 if stop != "mixed" or self._past_stop(at):
@@ -1887,8 +1904,12 @@ def _caret_reading(text, offset):
         lexer._resume(base.lexer.tokens, checkpoints[at], checkpoints[: at + 1])
     start = lexer.pos
     reading = _CaretReading(lexer, lexer._read_on(), start)
+    # A debug field's "=" may have dropped every checkpoint the reading had
+    # (_drop_debug_equals): it then holds nothing to resume.
     replaced = (
-        at >= 0 and lexer.checkpoints[-1].reach >= base.lexer.checkpoints[-1].reach
+        at >= 0
+        and lexer.checkpoints
+        and lexer.checkpoints[-1].reach >= base.lexer.checkpoints[-1].reach
     )
     kept = [r for r in store if r is not base] if replaced else list(store)
     _CARET_READINGS = (reading, *kept[: _STORE_SIZE - 1])
