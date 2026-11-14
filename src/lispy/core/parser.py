@@ -464,8 +464,9 @@ class _FieldState:
         self.open = open_brace
         # Index of the first token the expression can emit (right after "{").
         self.first = first
-        # The opening of each bracket open in the expression, innermost last.
-        self.brackets = []
+        # How many brackets are open in the expression (a count, so a
+        # checkpoint's copy of the field is the same size at any depth).
+        self.brackets = 0
         self.spec = False
         self.previous = None  # for the comma rule, as at the top level
         # [first token index, start, end, type] of the last token at depth 0,
@@ -476,8 +477,9 @@ class _FieldState:
 
 
 # A caret reading's lexer state at a loop top (_Lexer._checkpoint), never
-# changed once taken: ``ntokens`` is how many tokens it had, ``saved`` None
-# for an empty stack, else a copy of ``(stack, field-start records)``, and
+# changed once taken: ``ntokens`` is how many tokens it had, ``saved`` the
+# saved node of its top state (None for an empty stack), whose chain down
+# holds a copy of each state with its field-start record, and
 # ``reach`` the lexer's then (at least ``pos``). ``previous`` is shared: the
 # lexer replaces that list, never changes it.
 _Checkpoint = namedtuple(
@@ -522,6 +524,16 @@ class _Lexer:
         # no next line start) when off, as in tokenize.
         self.checkpoints = None
         self._next_checkpoint = math.inf
+        # The saved copies of the stack's states (_checkpoint), shared by the
+        # checkpoints: per depth a node (state copy, its field-start record's
+        # copy or None, the node below), the state each copies, and each
+        # copy by the id of that state. _low is the least stack depth any
+        # loop top has had since the last checkpoint, so the states below
+        # its top then were never changed since (_checkpoint).
+        self._saved_nodes = []
+        self._saved_states = []
+        self._saved_copies = {}
+        self._low = 0
         # The furthest offset of src any step so far read (_read): the state
         # at a loop top depends on src only up to it (_usable_checkpoint).
         self.reach = 0
@@ -554,6 +566,8 @@ class _Lexer:
         while not self.done:
             if self.pos >= self._next_checkpoint:
                 self._checkpoint()
+            if len(self.stack) < self._low:
+                self._low = len(self.stack)
             top = self.stack[-1] if self.stack else None
             if top is None or (isinstance(top, _FieldState) and not top.spec):
                 self._token(top)
@@ -570,27 +584,53 @@ class _Lexer:
         """Record the state at this loop top (_Checkpoint), the first one at
         or past the line start ``_next_checkpoint``.
 
-        The stack is copied with the records of its fields' field-start
-        tokens in one deepcopy, so a field's record that is the very dict
+        A step changes only the state on top of the stack when it starts, or
+        the one a pop in it leaves on top, and pushes only where it popped
+        nothing (or _recover replaces the stack, which resets this), so a
+        state below the top of every loop top since the last checkpoint is
+        unchanged since: its saved copy is shared, and only the states from
+        there up are copied, so a line costs what changed on it, never the
+        whole depth. They are copied with their fields' field-start records
+        in one deepcopy, whose memo maps each state below them to its saved
+        copy (a field's literal), so a field's record that is the very dict
         its token carries stays that dict in the copy, and one a recovery
         took apart (_recover's deepcopy) stays apart."""
         pos = self.pos
         self._read(pos)
-        saved = None
-        if self.stack:
+        stack = self.stack
+        nodes = self._saved_nodes
+        kept = max(0, min(self._low - 1, len(nodes), len(stack)))
+        for state in self._saved_states[kept:]:
+            del self._saved_copies[id(state)]
+        del nodes[kept:]
+        del self._saved_states[kept:]
+        changed = stack[kept:]
+        if changed:
+            memo = {}
+            for state in changed:
+                if isinstance(state, _FieldState):
+                    below = self._saved_copies.get(id(state.literal))
+                    if below is not None:
+                        memo[id(state.literal)] = below
             records = [
                 self.tokens[state.first - 1][3]
-                for state in self.stack
                 if isinstance(state, _FieldState)
+                else None
+                for state in changed
             ]
-            saved = copy.deepcopy((self.stack, records))
+            [copies, record_copies] = copy.deepcopy((changed, records), memo)
+            for state, state_copy, record in zip(changed, copies, record_copies):
+                nodes.append((state_copy, record, nodes[-1] if nodes else None))
+                self._saved_states.append(state)
+                self._saved_copies[id(state)] = state_copy
+        self._low = len(stack)
         self.checkpoints.append(
             _Checkpoint(
                 pos,
                 len(self.tokens),
                 self.previous,
                 self.closed_string_end,
-                saved,
+                nodes[-1] if nodes else None,
                 self.errored,
                 self.resumed_at,
                 self.reach,
@@ -618,13 +658,25 @@ class _Lexer:
         self.pos = checkpoint.pos
         self.previous = checkpoint.previous
         self.closed_string_end = checkpoint.closed_string_end
-        if checkpoint.saved is not None:
-            [stack, records] = copy.deepcopy(checkpoint.saved)
-            fields = [state for state in stack if isinstance(state, _FieldState)]
-            for field, record in zip(fields, records):
+        nodes = []
+        node = checkpoint.saved
+        while node is not None:
+            nodes.append(node)
+            node = node[2]
+        nodes.reverse()
+        [stack, records] = copy.deepcopy(
+            ([node[0] for node in nodes], [node[1] for node in nodes])
+        )
+        for field, record in zip(stack, records):
+            if isinstance(field, _FieldState):
                 [text, tktype, position_info, _] = self.tokens[field.first - 1]
                 self.tokens[field.first - 1] = [text, tktype, position_info, record]
-            self.stack = stack
+        self.stack = stack
+        # The restored states are the saved ones, unchanged so far.
+        self._saved_nodes = nodes
+        self._saved_states = list(stack)
+        self._saved_copies = {id(state): node[0] for state, node in zip(stack, nodes)}
+        self._low = len(stack)
         self.errored = checkpoint.errored
         self.resumed_at = checkpoint.resumed_at
         self.reach = checkpoint.reach
@@ -669,6 +721,7 @@ class _Lexer:
         # it also takes each field's record apart from its field-start
         # token's, as every resumed pass has.
         self.stack = copy.deepcopy(stack)
+        self._low = 0  # no saved copy is of these states
         self.tokens[-1] = [
             error.msg,
             "recovered",
@@ -791,9 +844,9 @@ class _Lexer:
                 self.stop_cut = [start, True]
         if field is not None:
             if tktype == "opening" or (tktype == "bad-prefix" and tk[-1] in "([{"):
-                field.brackets.append(tk[-1])
+                field.brackets += 1
             elif tktype == "closing" and field.brackets:
-                field.brackets.pop()
+                field.brackets -= 1
         if tktype not in ("new-line", "spaces"):
             context.previous = [tk, tktype]
         if tktype == "comment" and self.comments and field is None:
@@ -1808,22 +1861,24 @@ def _usable_checkpoint(checkpoints, common, offset):
 def _caret_reading(text, offset):
     """The reading (_CaretReading) of ``text`` up to code-point ``offset``
     (a caret): the stop pass, read on past each lexer error before the
-    offset (_Lexer._read_on), resumed from the latest usable checkpoint of
-    the stored reading whose text agrees longest with ``text``. Its result
-    is a full lex's, the recovered reading included."""
+    offset (_Lexer._read_on), resumed from the furthest usable checkpoint
+    of the stored readings (line starts from the reading whose text agrees
+    longest, when none has one). Its result is a full lex's, the recovered
+    reading included. It replaces the reading it resumed unless that one
+    got further (a later caret on the same text), which then stays too."""
     global _CARET_READINGS
     store = _CARET_READINGS
-    [base, common] = [None, 0]
+    [base, common, at, reach] = [None, 0, -1, -1]
     for reading in store:
         agreed = _common_prefix_len(reading.lexer.src, text)
-        if base is None or agreed > common:
-            [base, common] = [reading, agreed]
+        usable = _usable_checkpoint(reading.lexer.checkpoints, agreed, offset)
+        got = reading.lexer.checkpoints[usable].reach if usable >= 0 else -1
+        if base is None or (got, agreed) > (reach, common):
+            [base, common, at, reach] = [reading, agreed, usable, got]
     if base is None:
         line_starts = _line_starts(text)
-        at = -1
     else:
         line_starts = _derived_line_starts(base.lexer.line_starts, text, common)
-        at = _usable_checkpoint(base.lexer.checkpoints, common, offset)
     lexer = _Lexer(text, stop=offset, line_starts=line_starts)
     lexer.checkpoints = []
     lexer._next_line_start()
@@ -1832,7 +1887,10 @@ def _caret_reading(text, offset):
         lexer._resume(base.lexer.tokens, checkpoints[at], checkpoints[: at + 1])
     start = lexer.pos
     reading = _CaretReading(lexer, lexer._read_on(), start)
-    kept = [r for r in store if r is not base] if at >= 0 else list(store)
+    replaced = (
+        at >= 0 and lexer.checkpoints[-1].reach >= base.lexer.checkpoints[-1].reach
+    )
+    kept = [r for r in store if r is not base] if replaced else list(store)
     _CARET_READINGS = (reading, *kept[: _STORE_SIZE - 1])
     return reading
 

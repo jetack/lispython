@@ -2,6 +2,7 @@
 its results must be a full lex's, past lexer errors included."""
 
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -229,3 +230,70 @@ def test_a_keystroke_lexes_from_the_caret_line(cleared, error):
     text += "n"
     reading = parser._caret_reading(text, len(text))
     assert reading.start >= len(body) - len(lines[-1])
+
+
+def test_a_line_break_split_by_an_edit_is_read_anew(cleared):
+    # Defect: the line starts of a resumed reading are taken from its base
+    # up to the edit, so a lone CR turned into a CRLF keeps the old start
+    # after the CR, one character early, and every position after it moves.
+    for text in ["(a)\r(b c)\n(d e)", "(a)\r\n(b c)\n(d e)"]:
+        compare(text, len(text))
+
+
+def copied_size(monkeypatch):
+    """A counter of what the parser's deep copies copy: each new object
+    once, a list, tuple or dict also by its length."""
+    copied = [0]
+    deepcopy = parser.copy.deepcopy
+
+    def counted(value, memo=None):
+        memo = {} if memo is None else memo
+        before = set(memo)
+        result = deepcopy(value, memo)
+        for key, item in memo.items():
+            if key not in before and key != id(memo):
+                copied[0] += 1
+                if isinstance(item, (list, tuple, dict)):
+                    copied[0] += len(item)
+        return result
+
+    monkeypatch.setattr(parser, "copy", SimpleNamespace(deepcopy=counted))
+    return copied
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        # Literals nested in fields, one level per line.
+        lambda n: ('f"{\n' * n + "x" + '}"' * n, -1),
+        # Brackets open in one field, one per line.
+        lambda n: ('f"{' + "(\n" * n + "x", 0),
+    ],
+)
+def test_checkpoints_copy_only_what_changed(cleared, monkeypatch, time_bound, shape):
+    # Defect: each line's checkpoint copies the whole lexer stack (and a
+    # field's whole bracket stack), so text nested n deep across n lines
+    # costs time and memory quadratic in n. Twice the depth must copy
+    # about twice as much, never four times.
+    copied = copied_size(monkeypatch)
+    sizes = []
+    for n in (200, 400):
+        parser._clear_caret_caches()
+        copied[0] = 0
+        [text, back] = shape(n)
+        parser._caret_reading(text, len(text) + back)
+        sizes.append(copied[0])
+    assert sizes[1] < 3 * sizes[0], sizes
+
+
+def test_a_reading_at_an_earlier_caret_keeps_the_later_one(cleared):
+    # Defect: a reading of the same text at an earlier caret (a hover above
+    # the line being typed) replaces the reading that got to the later
+    # caret, so the next keystroke there lexes again from the earlier one.
+    body = "".join(f"(def f{i} [x] (print x))\n" for i in range(500))
+    text = body + "(pri"
+    parser.caret_context(text, len(text))
+    parser.caret_context(text, len(body) // 2)
+    text += "n"
+    reading = parser._caret_reading(text, len(text))
+    assert reading.start >= len(body) - len("(def f499 [x] (print x))\n")
