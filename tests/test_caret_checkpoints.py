@@ -289,6 +289,7 @@ def test_checkpoints_copy_only_what_changed(cleared, monkeypatch, time_bound, sh
         [text, back] = shape(n)
         parser._caret_reading(text, len(text) + back)
         sizes.append(copied[0])
+    assert sizes[0] > 0, sizes
     assert sizes[1] < 3 * sizes[0], sizes
 
 
@@ -357,4 +358,28 @@ def test_recovering_past_many_errors_copies_only_new_fields(
         text = 'f"{' * n + "{!}" * n
         parser._recovered_lexer(text, len(text))
         sizes.append(copied[0])
+    assert sizes[0] > 0, sizes
     assert sizes[1] < 3 * sizes[0], sizes
+
+
+def field_records(tokens):
+    return [extra for [_, tktype, _, extra] in tokens if tktype == "field-start"]
+
+
+def test_a_field_kept_past_a_lexer_error_leaves_its_token_unfilled(cleared):
+    # Defect: a field open across a lexer error keeps filling the record
+    # its field-start token carries, so the token gains the "end" the
+    # reader never gave it (a recovery takes the field's record apart from
+    # the token's). The outer field closes after the error in each text,
+    # read from scratch and resumed from a checkpoint past the error.
+    text = 'f"{(f"{!}") y}"'
+    assert field_records(parser._recovered_lexer(text, len(text))[0].tokens) == [
+        {},
+        {},
+    ]
+    text = 'f"{(f"{!}")\n y}"\n(a)'
+    parser._caret_reading(text, len(text))
+    text += " (b)"
+    reading = parser._caret_reading(text, len(text))
+    assert reading.start > text.index("\n")
+    assert field_records(reading.lexer.tokens) == [{}, {}]
