@@ -1545,10 +1545,7 @@ def test_a_completion_lexes_the_text_before_the_caret_once(
 
     monkeypatch.setattr(parser._Lexer, "run", counted)
     monkeypatch.setattr(server, reader, recorded)
-    parser.caret_context.cache_clear()
-    parser._recovered_context.cache_clear()
-    parser._recovered_lexer.cache_clear()
-    parser._caret_lexer.cache_clear()
+    parser._clear_caret_caches()
     run_completion(ls_with(source), position(line - 1, col))
     assert reads, f"the request never reached {reader}"
     assert passes == [len(prefix)] * lexings
@@ -1568,10 +1565,7 @@ def test_open_forms_past_the_last_line_reuse_the_word_spans_pass(monkeypatch):
         return run(lexer)
 
     monkeypatch.setattr(parser._Lexer, "run", counted)
-    parser.caret_context.cache_clear()
-    parser._recovered_context.cache_clear()
-    parser._recovered_lexer.cache_clear()
-    parser._caret_lexer.cache_clear()
+    parser._clear_caret_caches()
     assert pv.word_span(source, 5, 0) is not None
     server.attribute_context_p(source, 5, 0)
     assert [stop for text, stop in passes if text == source] == [len(source)]

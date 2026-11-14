@@ -1,0 +1,231 @@
+"""The caret reading resumes a stored reading's checkpoint (_caret_reading):
+its results must be a full lex's, past lexer errors included."""
+
+import random
+
+import pytest
+
+from lispy.core import parser
+from lispy.core.errors import LispyCompileError
+
+# Fragments reaching every lexer state: line breaks of each kind, f/t and
+# plain literals (triple, raw, escaped \" in a field), fields, doubled
+# braces, conversions, specs, debug =, field continuations, brackets, quote
+# marks, comments, commas, numbers. Random edits over them make multi-line
+# literals, fields across lines, {x= then a line break then }, and texts
+# with several lexer errors before the caret.
+FRAGMENTS = [
+    "\n",
+    "\r\n",
+    "\r",
+    'f"',
+    't"',
+    'rf"',
+    'f"""',
+    '"',
+    "'''",
+    '\\"',
+    '\\"\\"\\"',
+    "{",
+    "}",
+    "{{",
+    "}}",
+    "!r",
+    "!",
+    ":",
+    "=",
+    "x=",
+    "\\\n",
+    "(",
+    ")",
+    "[",
+    "]",
+    "x",
+    "ab",
+    " ",
+    "\t",
+    ";c",
+    "'",
+    "~@",
+    ",",
+    "1",
+    'f\\"',
+    '!"',
+]
+# The fragments that open a literal or a field, which a text built from the
+# others alone rarely holds across lines.
+OPENERS = ['f"', 'f"""', 't"', "{", '\\"', "x="]
+# Whole shapes whose reading hangs on text far past where lexing goes on, or
+# changes tokens a checkpoint holds: a debug field across lines, a string
+# after a conversion's "!" spanning lines, escaped strings in a field closed
+# by a bare quote well after a field on a later line.
+SHAPES = [
+    'f"{x=\n   }"',
+    'f"{x!"ab\n{y}cd\n" z}"',
+    'f"{\\"a\nb{y}\ncccccccccccc" + 1}"',
+    'f"{f\\"a\nb{y}\ncccccccccccc" + 1}"',
+]
+SEEDS = 4
+SAME_TEXT_RATE = 0.5
+# The delimiters whose doubling changes their reading.
+DOUBLED = "{}\"'"
+
+
+def normal(value):
+    """A token's parts as plain comparable data: an error by its message and
+    span, a dict by its items."""
+    if isinstance(value, LispyCompileError):
+        return (
+            "error",
+            value.msg,
+            value.lineno,
+            value.offset,
+            value.end_lineno,
+            value.end_offset,
+        )
+    if isinstance(value, dict):
+        return tuple(sorted((key, normal(item)) for key, item in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(normal(item) for item in value)
+    return value
+
+
+def forms_shape(forms):
+    if forms is None:
+        return None
+    return [
+        (repr(form), str(form), form.lineno, form.col_offset)
+        for form in forms
+        if hasattr(form, "lineno")
+    ]
+
+
+def observed(text, offset, openings):
+    """Everything a caret reading answers at offset of text."""
+    lexer, resumed_at = parser._recovered_lexer(text, offset)
+    before, line = text[:offset], text[offset:]
+    closers = {"(": ")", "[": "]", "{": "}"}
+    forms = []
+    for index, [tk, tktype, *_] in enumerate(lexer.tokens):
+        if tktype == "opening" and len(forms) < openings:
+            closer = closers[tk[-1]]
+            forms.append(
+                forms_shape(parser.caret_forms(line, 0, before, index, 0, closer))
+            )
+    return {
+        "context": parser.caret_context(text, offset),
+        "recovered": parser._recovered_context(text, offset),
+        "tokens": normal(lexer.tokens),
+        "resumed_at": resumed_at,
+        "stop_cut": lexer.stop_cut,
+        "stop": (lexer.stop_context, lexer.stop_symbol, lexer.closed_string_end),
+        "forms": forms,
+    }
+
+
+@pytest.fixture
+def cleared():
+    parser._clear_caret_caches()
+    yield
+    parser._clear_caret_caches()
+
+
+WEIGHTED = FRAGMENTS + OPENERS + ["\n"] * 4
+
+
+def compare(text, offset):
+    """Assert the reading at offset of text through the store as it is
+    equals a reading from scratch, leaving the store as the first left it;
+    whether the first resumed a checkpoint."""
+    store = parser._CARET_READINGS
+    parser._clear_caret_caches()
+    parser._CARET_READINGS = store
+    incremental = observed(text, offset, 3)
+    start = parser._caret_reading(text, offset).start
+    store = parser._CARET_READINGS
+    parser._clear_caret_caches()
+    scratch = observed(text, offset, 3)
+    parser._CARET_READINGS = store
+    assert incremental == scratch, (text, offset)
+    return start > 0
+
+
+def edit_and_compare(seed, steps):
+    """Random edits of a text, each read at a caret (mostly at the edit),
+    sometimes again at another caret, sometimes with another document read
+    in between; the number of readings that resumed a checkpoint."""
+    rng = random.Random(seed)
+    text = "".join(rng.choice(WEIGHTED) for _ in range(30))
+    other = "".join(rng.choice(WEIGHTED) for _ in range(30))
+    resumed = 0
+    for _ in range(steps):
+        at = rng.randint(0, len(text))
+        roll = rng.random()
+        delimiters = [i for i, c in enumerate(text) if c in DOUBLED]
+        if roll < 0.05:
+            piece = rng.choice(SHAPES)
+            text = text[:at] + piece + text[at:]
+            edit_end = at + len(piece)
+        elif roll < 0.15 and delimiters:
+            # A delimiter typed twice: {{, "" or """ where one stood, which
+            # the lexer told apart by reading past it.
+            at = rng.choice(delimiters)
+            text = text[: at + 1] + text[at] + text[at + 1 :]
+            edit_end = at + 2
+        elif roll < 0.55 or not text:
+            piece = "".join(rng.choice(WEIGHTED) for _ in range(rng.randint(1, 3)))
+            text = text[:at] + piece + text[at:]
+            edit_end = at + len(piece)
+        elif roll < 0.8:
+            text = text[:at] + text[at + rng.randint(1, 4) :]
+            edit_end = at
+        else:
+            piece = rng.choice(WEIGHTED)
+            text = text[:at] + piece + text[at + rng.randint(1, 4) :]
+            edit_end = at + len(piece)
+        if len(text) > 240:
+            cut = rng.randint(0, len(text) - 60)
+            text = text[:cut] + text[cut + 60 :]
+            edit_end = min(edit_end, len(text))
+        if rng.random() < 0.7:
+            offset = min(edit_end + rng.randint(0, 3), len(text))
+        else:
+            offset = rng.randint(0, len(text))
+        if rng.random() < 0.15:
+            # Another document read in between, so the store holds two.
+            other = other + rng.choice(WEIGHTED)
+            parser._caret_reading(other, rng.randint(0, len(other)))
+        resumed += compare(text, offset)
+        if rng.random() < SAME_TEXT_RATE:
+            # The same text at another caret, early on some line.
+            starts = parser._line_starts(text)[:-1]
+            compare(text, min(rng.choice(starts) + rng.randint(1, 3), len(text)))
+    return resumed
+
+
+def test_a_resumed_reading_is_a_full_lexs(cleared, time_bound):
+    # Defects: a checkpoint resumed for a text it is not valid for (the
+    # lexer had read past its reach, the stored reading's tokens changed
+    # after it was taken, a checkpoint holding tokens _drop_debug_equals
+    # deleted) gives the caret another context, other tokens or other forms
+    # than lexing the text from its start. Each step edits the text, then
+    # reads it at a caret through the warm store and from scratch. The
+    # readings must resume often, or this compares full lexes only.
+    steps = 1000
+    for seed in range(SEEDS):
+        assert edit_and_compare(seed, steps) > steps // 4
+
+
+@pytest.mark.parametrize("error", ["", '(print f"{x!}")\n'])
+def test_a_keystroke_lexes_from_the_caret_line(cleared, error):
+    # Defect: every keystroke lexes the whole text before the caret, so a
+    # long buffer costs its whole length per keystroke. After a reading of
+    # the text before the keystroke, the next reading resumes on the
+    # caret's line or the line before it, past a lexer error too.
+    lines = [f'(def f{i} [x] (print f"{{x}} {i}"))\n' for i in range(2000)]
+    body = error + "".join(lines)
+    text = body + "(pri"
+    parser.caret_context(text, len(text))
+    text += "n"
+    reading = parser._caret_reading(text, len(text))
+    assert reading.start >= len(body) - len(lines[-1])
