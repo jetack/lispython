@@ -2304,7 +2304,13 @@
     (= self.save-paths (frozenset))
     (= self.sources {})
     (= self.environments {})
-    (= self.file-environments {})))
+    (= self.file-environments {}))
+
+  (def outdated-p [self now]
+    "Whether a source was compiled under a macro epoch other than now (the
+     current macro_modules.epoch; None, a drop due, makes every one so)."
+    (return (any ((!= (sub entry 3) now)
+                  for entry in (list (.values self.sources)))))))
 
 (def _regular-package-p [directory]
   "Whether directory is a regular package (it holds an __init__.py or
