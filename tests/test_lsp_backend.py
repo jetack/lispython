@@ -2795,12 +2795,24 @@ def test_saving_a_macro_module_another_folder_requires_sweeps_the_view(
     swept = []
     backends._sweep_soon = lambda target, uris: swept.append(target)
 
+    threads = {}
+    real_epoch = backend.macro_epoch
+
+    def recording_epoch():
+        threads["epoch"] = threading.current_thread()
+        return real_epoch()
+
+    monkeypatch.setattr(backend, "macro_epoch", recording_epoch)
+
     async def save():
+        threads["loop"] = threading.current_thread()
         backends.document_saved(mac.as_uri())
         await asyncio.gather(*backends._tasks)
 
     asyncio.run(save())
     assert swept == []
+    # The epoch read stats every tracked file and may drop modules: not on the loop.
+    assert threads["epoch"] is not threads["loop"]
     mac.write_text("(defmacro m [] (return 'second))\n")
     asyncio.run(save())
     assert swept == [client]
