@@ -2585,10 +2585,12 @@
    from a file-link script alone (_environments), which the plain module's
    sweep replaces.  A file-link script whose entry names a dir outside the
    project and not holding it (one holding it never gets a project
-   spelling) asks again on every open, since only a project walk learns that
-   a directory link made since gives that dir a project spelling (lib ->
-   /out/lib after the sweep of scripts/a.lpy -> /out/lib/a.lpy) and no file
-   event fires for one.  No loop: an open's sweep is the only cost, a sweep
+   spelling) asks again on every open, since only a project walk learns
+   that a directory link made since gives that dir a project spelling (lib
+   -> /out/lib after the sweep of scripts/a.lpy -> /out/lib/a.lpy) and no
+   file event fires for one; one already open when the link is made is
+   respelled only by the next sweep (a save, a module file created or
+   deleted, a start, or reopening it).  No loop: an open's sweep is the only cost, a sweep
    never opens a document, and after it the open plain module makes the
    list start with the root."
   (= [env-root dirs] (_module-environment lpy-path
