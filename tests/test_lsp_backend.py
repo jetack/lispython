@@ -2759,6 +2759,46 @@ def test_a_script_file_link_in_an_outside_dir_names_its_real_directory(
     assert swept == [other]
 
 
+def test_saving_a_macro_module_another_folder_requires_sweeps_the_view(
+    tmp_path, monkeypatch
+):
+    # Defect: a save sweeps another view only when its real path is below that
+    # view's save-paths, which hold the files it shadows, not what they
+    # require; a macro module in another folder on sys.path left the shadow
+    # on the old expansion.
+    proj = tmp_path / "proj"
+    other = tmp_path / "b"
+    proj.mkdir()
+    other.mkdir()
+    (proj / "main.lpy").write_text("(require xfold_mac)\n(= y (xfold_mac.m))\n")
+    mac = other / "xfold_mac.lpy"
+    mac.write_text("(defmacro m [] (return 'first))\n")
+    monkeypatch.syspath_prepend(str(other))
+    monkeypatch.delitem(sys.modules, "xfold_mac", raising=False)
+    folders = [SimpleNamespace(uri=proj.as_uri()), SimpleNamespace(uri=other.as_uri())]
+    backends = backend.Backends(lambda: folders, cache_home=str(tmp_path / "cache"))
+    monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: ["unused"])
+    backends.configure({"backend": "basedpyright"})
+    client = backends.client_for((proj / "main.lpy").as_uri())
+    assert backends.client_for(mac.as_uri()) is not client
+    client.state = "running"
+    client.process = SimpleNamespace(returncode=None)
+    client._prepare_view_root([])
+    entry = client.manifest.sources[str(proj / "main.lpy")]
+    assert entry[2]
+    real = os.path.realpath(mac)
+    assert not any(pv.below_p(real, place) for place in client.manifest.save_paths)
+    shadow = pathlib.Path(client.view_root.path) / "main.py"
+    assert "y = first" in shadow.read_text()
+    mac.write_text("(defmacro m [] (return 'second))\n")
+    swept = []
+    backends._sweep_soon = lambda target, uris: swept.append(target)
+    backends.document_saved(mac.as_uri())
+    assert swept == [client]
+    client._prepare_view_root([])
+    assert "y = second" in shadow.read_text()
+
+
 def test_a_sweep_keeps_the_last_sweeps_save_paths_during_its_walks(
     tmp_path, monkeypatch
 ):

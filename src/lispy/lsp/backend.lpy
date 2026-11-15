@@ -30,6 +30,7 @@
 (from pygls.protocol [default-converter])
 (from pygls.uris [to-fs-path])
 
+(from lispy.lsp.macro-modules [epoch as macro-epoch])
 (from lispy.lsp.python-view [PYREFLY-CONFIG PYRIGHT-CONFIG ShadowManifest below-p
                              config-files
                              new-environment-p outside-path read-quietly
@@ -1550,7 +1551,9 @@
      save), and a sweep (_sweep-soon) of every other backend whose view
      may shadow the file at its real path (ShadowManifest.save-paths: its
      project, a nested workspace folder's file included, its outside dirs
-     and the targets of the links its walks met).  Call on the loop."
+     and the targets of the links its walks met), or that holds a shadow
+     compiled under another macro epoch (a saved macro module may lie
+     outside every view's save-paths).  Call on the loop."
     (try
       (= client (._existing self lpy-uri))
       (if (and (is-not client None) (or client.running client.starting))
@@ -1566,13 +1569,19 @@
       ;; its next sweep.  By directory where one is shadowed whole, not by
       ;; source: a new file there has no shadow yet, and the real path
       ;; matches whatever spelling the editor saved it through.
+      ;; A save of a macro module a shadow required from outside that view's
+      ;; save-paths (another folder on sys.path) moves the macro epoch, and
+      ;; the shadows compiled under the old one are stale, so every view
+      ;; holding one sweeps.
       (= path (to-fs-path lpy-uri))
       (if (is-not path None)
           (do (= real (osp.realpath path))
+              (= now (macro-epoch))
               (for other in (list (.values self.clients))
                 (if (and (is-not other client)
-                         (any ((below-p real place)
-                               for place in other.manifest.save-paths)))
+                         (or (any ((below-p real place)
+                                   for place in other.manifest.save-paths))
+                             (.outdated-p other.manifest now)))
                     (._sweep-soon self other [])))))
       (except [Exception]
         (.exception logger "lispython LSP: backend save failed for %s" lpy-uri))))
