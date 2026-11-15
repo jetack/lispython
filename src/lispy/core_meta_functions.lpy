@@ -11,19 +11,22 @@
 
 ;; The generated code binds no lasting global of the module it runs in
 ;; (defmacro's scope function is deleted right after it runs): it reaches
-;; every module it needs through __import__ (read from a function's
-;; __builtins__), so a user's own importlib stays theirs and a macro named
+;; every module it needs through __import__ (read from an unstarted
+;; generator's frame, whose f_builtins is the dict an import statement reads;
+;; function.__builtins__ does not exist on PyPy), so a user's own importlib
+;; stays theirs and a macro named
 ;; importlib does not clash with the next defmacro.  The one import statement
 ;; is defmacro's import of the macro tools, local to its scope function, and
 ;; it stays a statement so the Python backend resolves the names to their
 ;; declarations.  Fresh nodes per use, since compiling may change a node in
 ;; place.
 (def builtin [name]
-  "The generated code's form for the builtin NAME, read from a function's
-   __builtins__, never by a global lookup: the user module can rebind a global
-   name (or make it a macro), while a function's __builtins__ is the dict an
-   import statement reads."
-  (return `(sub (. (lambda [] 0) __builtins__) ~name)))
+  "The generated code's form for the builtin NAME, read from an unstarted
+   generator's frame (f_builtins), never by a global lookup: the user module
+   can rebind a global name (or make it a macro), while the frame's f_builtins
+   is the dict an import statement reads.  The frame binds no name, and
+   function.__builtins__ does not exist on PyPy."
+  (return `(sub (. (. ((lambda [] (yield))) gi-frame) f-builtins) ~name)))
 
 (def macro-table []
   "The generated code's form for the module lispy.core.macro_table."
