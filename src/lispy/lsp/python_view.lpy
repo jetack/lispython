@@ -2589,8 +2589,9 @@
    that a directory link made since gives that dir a project spelling (lib
    -> /out/lib after the sweep of scripts/a.lpy -> /out/lib/a.lpy) and no
    file event fires for one; one already open when the link is made is
-   respelled only by the next sweep (a save, a module file created or
-   deleted, a start, or reopening it).  No loop: an open's sweep is the only cost, a sweep
+   respelled only by the next sweep of the view, whatever starts it (a
+   save, a module file created or deleted, a start, a workspace-folder
+   change, reopening it, ...).  No loop: an open's sweep is the only cost, a sweep
    never opens a document, and after it the open plain module makes the
    list start with the root."
   (= [env-root dirs] (_module-environment lpy-path
