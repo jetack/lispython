@@ -25,8 +25,8 @@
 (from lispy.core.errors [compile-errors LispyCompileError])
 (from lispy.core.importer [finder-loader-details finder-suffixes renames-modules-p])
 (from lispy.core.macro [prelude-opted-out])
-(from lispy.core.parser [_WORD_TOKENS parse run-tokens source-offset split-lines
-                          tokenize])
+(from lispy.core.parser [_WORD_TOKENS parse parse-buffer run-tokens source-offset
+                          split-lines tokenize])
 (from lispy.core.builtins [LAMBDA-HEADS])
 (from lispy.core.compiler.expr [param-bindings])
 (from lispy.core.compiler.stmt [import-bindings type-alias-p])
@@ -2592,7 +2592,7 @@
   (= tree [])
   (for text in (buffer-texts source line)
     (try
-      (.extend tree (parse text :partial True))
+      (.extend tree (parse-buffer text))
       (except [Exception]
         (pass))))
   (return (name-spellings tree)))
@@ -2658,7 +2658,7 @@
   (= names {})
   (for text in (buffer-texts source line)
     (try
-      (.update names (collect-definitions (parse text :partial True) doc.uri
+      (.update names (collect-definitions (parse-buffer text) doc.uri
                                          :params True))
       (except [Exception]
         (pass))))
@@ -2723,7 +2723,7 @@
   (= key (name-key base))
   (for text in (buffer-texts source line)
     (try
-      (= stack (list (parse text :partial True)))
+      (= stack (parse-buffer text))
       (except [Exception]
         (continue)))
     (while stack

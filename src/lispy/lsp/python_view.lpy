@@ -235,6 +235,10 @@
 ;; word spelling a Python name) is the reader's (completion-word-span,
 ;; word-parts in core/parser.py), never a character table of its own.
 
+;; Kept for the few readers of one request's caret (word-span, caret-tokens,
+;; caret-forms, code-symbol-p), so the whole source is split once per caret:
+;; the result is a tuple of strs and an int, shared safely.
+(deco (functools.lru-cache :maxsize 8)
 (def _caret-line [source line col]
   "(text, col, before) of the caret at the 1-based line and code-point col
    of source: the line's text, col clamped to it, and the source before the
@@ -246,7 +250,7 @@
       (return None))
   (= text (sub lines (- line 1)))
   (= line-start ((source-offset source) line 0))
-  (return (, text (min col (len text)) (sub source [: line-start]))))
+  (return (, text (min col (len text)) (sub source [: line-start])))))
 
 (def word-span [source line col]
   "completion-word-span's (start, replace-start, end) at the 1-based line and
