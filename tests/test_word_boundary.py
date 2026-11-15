@@ -417,10 +417,7 @@ def chars(entries):
 def _recover_past_errors(errors):
     """Read the word on a line after ``errors`` lexer errors, every caret
     cache emptied first, so the recovery runs in full."""
-    parser.caret_context.cache_clear()
-    parser._recovered_context.cache_clear()
-    parser._recovered_lexer.cache_clear()
-    parser._caret_lexer.cache_clear()
+    parser._clear_caret_caches()
     before = 'f"{x!}" (a b)\n' * errors
     assert completion_word_span("(fo", 3, before) == (1, 1, 3)
 
@@ -447,12 +444,10 @@ def test_resuming_past_more_errors_finds_no_more_line_starts(monkeypatch):
     assert counts[0] == counts[1], counts
 
 
-def test_resuming_past_many_errors_copies_the_tokens_once(monkeypatch):
+def test_resuming_past_many_errors_copies_no_tokens(monkeypatch):
     # Defect: each resumed pass copies the whole token list so far, so k
     # lexer errors before the caret copy k lists as long as the buffer's
-    # tokens. Only the cached first pass's list is copied (it must stay
-    # unchanged for caret_context); every later pass takes over the list of
-    # the pass it resumes, so all resumed passes share one list.
+    # tokens. Every pass, the first included, lexes on in one list.
     lists = []
     run = parser._Lexer.run
 
@@ -462,10 +457,8 @@ def test_resuming_past_many_errors_copies_the_tokens_once(monkeypatch):
 
     monkeypatch.setattr(parser._Lexer, "run", recorded)
     _recover_past_errors(20)
-    [first, *resumed] = lists
-    assert len(resumed) >= 20
-    assert len({id(tokens) for tokens in resumed}) == 1
-    assert resumed[0] is not first
+    assert len(lists) >= 21
+    assert len({id(tokens) for tokens in lists}) == 1
 
 
 def spec_word_span(rule):

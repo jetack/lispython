@@ -1,9 +1,11 @@
 import contextvars
 import copy
 import functools
+import math
 import re
-from bisect import bisect_right
-from collections import deque
+from bisect import bisect_left, bisect_right
+from collections import deque, namedtuple
+from operator import attrgetter
 from tokenize import Binnumber, Floatnumber, Hexnumber, Imagnumber, Octnumber
 
 from lispy.core.compiler.features import require
@@ -278,14 +280,16 @@ def source_offset(src):
     return lambda lineno, col_offset: line_starts[lineno - 1] + col_offset
 
 
-def _source_locator(src):
+def _source_locator(src, line_starts=None):
     """locate(i, j) -> position_info of src[i:j], in any order of calls.
 
-    The line starts are found once, so a position costs at most a bisection,
-    never a count from the start of the source (or of a token): counting made
-    a literal with many fields quadratic.
+    The line starts (``_line_starts``, found here unless given) are found
+    once, so a position costs at most a bisection, never a count from the
+    start of the source (or of a token): counting made a literal with many
+    fields quadratic.
     """
-    line_starts = _line_starts(src)
+    if line_starts is None:
+        line_starts = _line_starts(src)
     # [line, its start, the next line's start] of the last position: tokens
     # come in order, so most lookups stay on that line.
     last = [1, 0, line_starts[1]]
@@ -460,8 +464,9 @@ class _FieldState:
         self.open = open_brace
         # Index of the first token the expression can emit (right after "{").
         self.first = first
-        # The opening of each bracket open in the expression, innermost last.
-        self.brackets = []
+        # How many brackets are open in the expression (a count, so a
+        # checkpoint's copy of the field is the same size at any depth).
+        self.brackets = 0
         self.spec = False
         self.previous = None  # for the comma rule, as at the top level
         # [first token index, start, end, type] of the last token at depth 0,
@@ -469,6 +474,18 @@ class _FieldState:
         self.tail = None
         self.record = record  # shared with the parser through the token
         self.nested = False  # a field has opened in its format spec
+
+
+# A caret reading's lexer state at a loop top (_Lexer._checkpoint), never
+# changed once taken: ``ntokens`` is how many tokens it had, ``saved`` the
+# saved node of its top state (None for an empty stack), whose chain down
+# holds a copy of each state with its field-start record, and
+# ``reach`` the lexer's then (at least ``pos``). ``previous`` is shared: the
+# lexer replaces that list, never changes it.
+_Checkpoint = namedtuple(
+    "_Checkpoint",
+    "pos ntokens previous closed_string_end saved errored resumed_at reach",
+)
 
 
 class _Lexer:
@@ -492,15 +509,41 @@ class _Lexer:
     a plain string in a field.
     """
 
-    def __init__(self, src, comments=False, stop=None, locate=None):
+    def __init__(self, src, comments=False, stop=None, line_starts=None):
         self.src = src
         # With a stop offset (caret_context), lexing ends where it would read
         # past it, recording what the offset lies in.
         self.stop = stop
         self.comments = comments  # emit top-level "comment" tokens
-        # A pass resuming another over the same src takes its locator
-        # (_recovered_lexer), which found the line starts once.
-        self.locate = _source_locator(src) if locate is None else locate
+        # src's line starts (_line_starts), found here unless given: a caret
+        # reading derives them from the reading it resumes (_caret_reading).
+        self.line_starts = _line_starts(src) if line_starts is None else line_starts
+        self.locate = _source_locator(src, self.line_starts)
+        # A caret reading's checkpoints (_Checkpoint, in the order taken),
+        # one at the first loop top at or past each line start; None (and
+        # no next line start) when off, as in tokenize.
+        self.checkpoints = None
+        self._next_checkpoint = math.inf
+        # The saved copies of the stack's states (_checkpoint), shared by the
+        # checkpoints: per depth a node (state copy, its field-start record's
+        # copy or None, the node below), the state each copies, and each
+        # copy by the id of that state. _low is the least stack depth any
+        # loop top has had since the last checkpoint, so the states below
+        # its top then were never changed since (_checkpoint).
+        self._saved_nodes = []
+        self._saved_states = []
+        self._saved_copies = {}
+        self._low = 0
+        # The least stack depth any loop top has had since the last recovery
+        # (_recover): the fields below it then are taken apart already.
+        self._fresh = 0
+        # The furthest offset of src any step so far read (_read): the state
+        # at a loop top depends on src only up to it (_usable_checkpoint).
+        self.reach = 0
+        # Whether a pass has met a lexer error, and where the last pass
+        # resumed past one (_recover).
+        self.errored = False
+        self.resumed_at = 0
         self.tokens = []
         self.stack = []  # _LiteralState / _FieldState, innermost last
         self.pos = 0
@@ -524,12 +567,210 @@ class _Lexer:
 
     def run(self):
         while not self.done:
+            depth = len(self.stack)
+            if depth < self._low:
+                self._low = depth
+            if depth < self._fresh:
+                self._fresh = depth
+            if self.pos >= self._next_checkpoint:
+                self._checkpoint()
             top = self.stack[-1] if self.stack else None
             if top is None or (isinstance(top, _FieldState) and not top.spec):
                 self._token(top)
             else:
                 self._body(top)
         return self.tokens
+
+    def _read(self, i):
+        """A step read src up to ``i``, past where lexing goes on from."""
+        if i > self.reach:
+            self.reach = i
+
+    def _checkpoint(self):
+        """Record the state at this loop top (_Checkpoint), the first one at
+        or past the line start ``_next_checkpoint``.
+
+        A step changes only the state on top of the stack when it starts, or
+        the one a pop in it leaves on top, and pushes only where it popped
+        nothing (_recover, which changes fields lower down, lowers _low to
+        them). _low takes in every loop top since the last checkpoint, this
+        one included (run folds it in first), so a state below the top of
+        each of them is unchanged since: its saved copy is shared, and only
+        the states from there up are copied, so a line costs what changed
+        on it, never the whole depth. They are copied with their fields'
+        field-start records in one deepcopy, whose memo maps each state
+        below them to its saved copy (a field's literal), so a field's
+        record that is the very dict its token carries stays that dict in
+        the copy, and one a recovery took apart (_recover) stays apart."""
+        pos = self.pos
+        self._read(pos)
+        stack = self.stack
+        nodes = self._saved_nodes
+        kept = max(0, min(self._low - 1, len(nodes)))
+        for state in self._saved_states[kept:]:
+            del self._saved_copies[id(state)]
+        del nodes[kept:]
+        del self._saved_states[kept:]
+        changed = stack[kept:]
+        if changed:
+            memo = {}
+            for state in changed:
+                if isinstance(state, _FieldState):
+                    below = self._saved_copies.get(id(state.literal))
+                    if below is not None:
+                        memo[id(state.literal)] = below
+            records = [
+                self.tokens[state.first - 1][3]
+                if isinstance(state, _FieldState)
+                else None
+                for state in changed
+            ]
+            [copies, record_copies] = copy.deepcopy((changed, records), memo)
+            for state, state_copy, record in zip(changed, copies, record_copies):
+                nodes.append((state_copy, record, nodes[-1] if nodes else None))
+                self._saved_states.append(state)
+                self._saved_copies[id(state)] = state_copy
+        self._low = len(stack)
+        self.checkpoints.append(
+            _Checkpoint(
+                pos,
+                len(self.tokens),
+                self.previous,
+                self.closed_string_end,
+                nodes[-1] if nodes else None,
+                self.errored,
+                self.resumed_at,
+                self.reach,
+            )
+        )
+        self._next_line_start()
+
+    def _next_line_start(self):
+        """The next checkpoint is at the first line start past pos."""
+        starts = self.line_starts
+        self._next_checkpoint = starts[bisect_right(starts, self.pos)]
+
+    def _resume(self, tokens, checkpoint, checkpoints):
+        """Lex on from ``checkpoint`` of a reading of a text that agrees with
+        src as far as the checkpoint's reach (_usable_checkpoint): its
+        ``tokens`` up to the checkpoint (a copy: a reading's list is never
+        changed) and ``checkpoints`` (a copy of the list up to this one)
+        become this lexer's.
+
+        The stored stack is copied again, so a checkpoint never changes. A
+        field open at the checkpoint gets its field-start token anew with the
+        copy's record: the stored reading's token carries the dict its own
+        lexing went on to fill (its "end"), which this one must not see."""
+        self.tokens = tokens[: checkpoint.ntokens]
+        self.pos = checkpoint.pos
+        self.previous = checkpoint.previous
+        self.closed_string_end = checkpoint.closed_string_end
+        nodes = []
+        node = checkpoint.saved
+        while node is not None:
+            nodes.append(node)
+            node = node[2]
+        nodes.reverse()
+        [stack, records] = copy.deepcopy(
+            ([node[0] for node in nodes], [node[1] for node in nodes])
+        )
+        for field, record in zip(stack, records):
+            if isinstance(field, _FieldState):
+                [text, tktype, position_info, _] = self.tokens[field.first - 1]
+                self.tokens[field.first - 1] = [text, tktype, position_info, record]
+        self.stack = stack
+        # The restored states are the saved ones, unchanged so far.
+        self._saved_nodes = nodes
+        self._saved_states = list(stack)
+        self._saved_copies = {id(state): node[0] for state, node in zip(stack, nodes)}
+        self._low = len(stack)
+        self.errored = checkpoint.errored
+        self.resumed_at = checkpoint.resumed_at
+        self.reach = checkpoint.reach
+        self.checkpoints = checkpoints
+        self._next_line_start()
+
+    def _recover(self):
+        """Resume past the lexer error that ended the last pass, in place
+        (_caret_reading's reading past errors).
+
+        The stack kept is the stopped pass's up to its innermost literal (the
+        fields above it dropped). An escaped literal refused at its own opening
+        (a bare " in ``f\\"a"``) is dropped too, with the fields above the next
+        one: resumed in, it would meet the same bare " again. The pass resumes
+        at the error's end, or where the last pass resumed when that is later
+        (an escaped literal's opening lies before it). Any other error not
+        ending past where its pass resumed drops the innermost literal kept as
+        well (none does today), so the reading always ends: each pass moves
+        forward or holds fewer literals. The error's token becomes a
+        "recovered" token, extra ``(error, kept)``, ``kept`` the number of
+        literals and fields kept."""
+        # The error is the last token's: an "error" token, or a plain string
+        # carrying its own.
+        error = self.tokens[-1][3]
+        starts = self.line_starts
+        start = starts[error.lineno - 1] + error.offset - 1
+        end = starts[error.end_lineno - 1] + error.end_offset - 1
+        stack = self.stack
+        while stack and isinstance(stack[-1], _FieldState):
+            stack.pop()
+        # A bare " refusing the escaped literal itself is placed at its
+        # opening quote (_escaped_error); any error not past where its pass
+        # resumed would be met again from there, so the literal goes too.
+        escaped = stack and stack[-1].escaped_in is not None
+        if stack and (
+            (escaped and stack[-1].quote_start == start) or end <= self.resumed_at
+        ):
+            stack.pop()
+            while stack and isinstance(stack[-1], _FieldState):
+                stack.pop()
+        # Each kept field's record is taken apart from its field-start
+        # token's: the token keeps the dict as it was, and the field fills a
+        # copy (its "end"). The fields below every loop top's since the last
+        # recovery were taken apart then and never popped, so only those
+        # from there up are copied: k errors cost no k copies of the stack.
+        fresh = min(self._fresh, len(stack))
+        for state in stack[fresh:]:
+            if isinstance(state, _FieldState):
+                state.record = copy.deepcopy(state.record)
+        self._fresh = len(stack)
+        # The fields from there up changed: no saved copy of them is kept.
+        self._low = min(self._low, fresh + 1)
+        self.tokens[-1] = [
+            error.msg,
+            "recovered",
+            {
+                "lineno": error.lineno,
+                "col_offset": error.offset - 1,
+                "end_lineno": error.end_lineno,
+                "end_col_offset": error.end_offset - 1,
+            },
+            (error, len(stack)),
+        ]
+        self.errored = True
+        self.done = False
+        self.stop_context = None
+        self.stop_symbol = False
+        self.stop_cut = None
+        self.pos = self.resumed_at = max(end, self.resumed_at)
+        if self.checkpoints is not None:
+            self._next_line_start()
+
+    def _read_on(self):
+        """Run the passes of a caret reading: the first pass (or what is left
+        of it), then one more past each lexer error before the stop
+        (_recover), until lexing reaches the stop. Returns the first pass's
+        ``(stop_context, closed_string_end, stop_symbol)``, None where it met
+        an error (before or after this lexer's checkpoint)."""
+        errored = self.errored
+        self.run()
+        first = None
+        if not errored and self.stop_context is not None:
+            first = (self.stop_context, self.closed_string_end, self.stop_symbol)
+        while self.stop_context is None:
+            self._recover()
+            self.run()
+        return first
 
     def _emit(self, text, tktype, i, j, extra=None):
         self.tokens.append([text, tktype, self.locate(i, j), extra])
@@ -617,9 +858,9 @@ class _Lexer:
                 self.stop_cut = [start, True]
         if field is not None:
             if tktype == "opening" or (tktype == "bad-prefix" and tk[-1] in "([{"):
-                field.brackets.append(tk[-1])
+                field.brackets += 1
             elif tktype == "closing" and field.brackets:
-                field.brackets.pop()
+                field.brackets -= 1
         if tktype not in ("new-line", "spaces"):
             context.previous = [tk, tktype]
         if tktype == "comment" and self.comments and field is None:
@@ -668,6 +909,10 @@ class _Lexer:
         quote = quote_text.replace("\\", "")
         if kind == "string":
             [piece, stop, at] = scan_string_body(src, body, quote_text, raw, kind)
+            # Through the closing quote, which the stop is compared with even
+            # where lexing goes on before it (a string after a conversion's
+            # "!" is refused at its opening, and the reading resumes there).
+            self._read(at + len(quote_text) if stop == "quote" else at + 1)
             closed = at + len(quote_text) - 1 if stop == "quote" else len(src)
             if self._past_stop(closed):
                 if stop != "mixed" or self._past_stop(at):
@@ -775,6 +1020,7 @@ class _Lexer:
             literal.kind,
             self._doubled(spec),
         )
+        self._read(at + 1)
         brk = None
         if spec is not None and len(literal.quote.replace("\\", "")) == 1:
             brk = self._spec_line_break(self.pos, at)
@@ -897,11 +1143,12 @@ class _Lexer:
             # The conversion ends at the first : or } after the ! (any error
             # in it lies before that): with none before the stop, the stop
             # is in its text.
-            if self.stop is not None and (
-                _CONVERSION_END_RE.search(src, at + 1, self.stop) is None
-            ):
-                self._reached("text")
-                return
+            if self.stop is not None:
+                found = _CONVERSION_END_RE.search(src, at + 1, self.stop)
+                if found is None:
+                    self._reached("text")
+                    return
+                self._read(found.end())
             at = self._conversion(field, at)
             if at is None:
                 return
@@ -1023,7 +1270,9 @@ class _Lexer:
             # The string holds the stop, but the reader refuses the
             # conversion at its opening whatever it holds: that refusal is
             # where lexing ends, with no context (_recovered_context resumes
-            # after it).
+            # after it). That depends on where the stop is, past any offset
+            # read so far: no checkpoint from here on is ever resumed.
+            self._read(math.inf)
             self.stop_context = None
             msg = f"{self.stack[-1].literal.kind}: invalid conversion character"
             self._emit_error(self._error(msg, at, at + 1))
@@ -1041,6 +1290,11 @@ class _Lexer:
             return
         [index, start, _, _] = tail
         del self.tokens[index:]
+        # A checkpoint's tokens are the reading's first ones: drop those
+        # holding a token deleted here.
+        checkpoints = self.checkpoints
+        while checkpoints and checkpoints[-1].ntokens > index:
+            checkpoints.pop()
         pos = start
         while pos < equals:
             m = _FIELD_TOKEN_RE.search(self.src, pos, equals)
@@ -1530,21 +1784,140 @@ _CONTEXT_TOKEN_RES = {
 _FIELD_DELIMITER_RE = re.compile(_FIELD_DELIMITER)
 
 
-# The stop pass over text up to a caret, kept with its tokens. One is kept,
-# since the tokens of a long buffer are large: a request reads one caret's
-# text. Past a lexer error the last resumed pass is kept the same way
-# (_recovered_lexer), with its own copy of the tokens. The two caches evict
-# apart, so they may hold two carets' texts, but at most two token lists
-# are alive.
+# The caret readings (_caret_reading). A completion reads the text before
+# its caret on every keystroke, and that text differs from the last
+# reading's only from the edited line on, so a reading resumes the latest
+# checkpoint of a stored reading that is still valid for its text and lexes
+# only from there to the caret. The store is content-addressed: whether a
+# checkpoint is valid is decided by comparing the two texts
+# (_usable_checkpoint), never by being told of an edit, so no editor event
+# has to reach it and none can be missed. It keeps the last few readings,
+# in practice one per document, a reading replacing the one it resumed.
+# Alive are at most these readings' token lists and checkpoints, and
+# consecutive readings of a document share the token objects before the
+# edited line (a reading's list starts as a slice of its base's). The store
+# is replaced whole by assignment: a reading lost to a concurrent request
+# only costs a full lex.
+_STORE_SIZE = 4
+_CARET_READINGS = ()
+# How far past a checkpoint's reach the texts must still agree: the regex
+# lookahead past a token's end ($ before a final "\n", \Z, (?=...) and
+# (?!...) of up to 3 characters: \", !=, a field's continuation \ + CRLF)
+# and scan_string_body's peeks past the character it stops at ({{, a triple
+# quote).
+_CHECKPOINT_LOOKAHEAD = 8
+# _common_prefix_len compares texts in blocks of this many characters.
+_PREFIX_BLOCK = 1 << 16
+
+# A reading of a text up to a caret: the lexer of its last pass (its tokens
+# the recovered tokens through the caret, its checkpoints and line starts),
+# the first pass's (stop_context, closed_string_end, stop_symbol) or None
+# where the first pass met a lexer error, and the offset lexing started at
+# (a checkpoint's pos, 0 from scratch).
+_CaretReading = namedtuple("_CaretReading", "lexer first start")
+
+
+def _common_prefix_len(a, b):
+    """The length of the longest common prefix of strings a and b, by slice
+    comparisons only (C speed, never a loop per character): block by block,
+    then a bisection inside the first block that differs."""
+    n = min(len(a), len(b))
+    lo = 0
+    while lo < n:
+        hi = min(lo + _PREFIX_BLOCK, n)
+        if a[lo:hi] != b[lo:hi]:
+            break
+        lo = hi
+    else:
+        return n
+    # a[:lo] == b[:lo] and a[lo:hi] != b[lo:hi].
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _derived_line_starts(starts, text, common):
+    """``_line_starts(text)`` from ``starts``, those of a text agreeing with
+    ``text`` on its first ``common`` characters: a start s with s + 1 <
+    common is one of text's too (the character after a lone CR included),
+    the rest are found from the last of those."""
+    kept = starts[: max(bisect_left(starts, common - 1), 1)]
+    kept.extend(m.end() for m in _LINE_BREAK_RE.finditer(text, kept[-1]))
+    kept.append(len(text) + 1)
+    return kept
+
+
+def _usable_checkpoint(checkpoints, common, offset):
+    """The index of the last of a reading's ``checkpoints`` that a reading
+    of another text up to ``offset`` may resume, the two texts agreeing on
+    their first ``common`` characters; -1 for none.
+
+    The state at a loop top is a function of the text the lexer has read so
+    far, and of the stop only through checks that compared it with
+    positions below that extent: a check against the stop (_past_stop,
+    ``end == stop``, the conversion's search up to it) answered "before
+    the stop" for a position up to the checkpoint's reach, so it answers the
+    same for any stop past that reach, and every step that read the text
+    past where lexing went on raised the reach to what it read
+    (_Lexer._read), the regex lookahead aside, which _CHECKPOINT_LOOKAHEAD
+    covers (a lexer error's span needs neither: lexing resumes at or past
+    its end, _Lexer._recover). So the checkpoint is the new reading's state
+    too when the texts agree up to its reach plus that lookahead and the
+    new stop is past its reach. The reach never decreases, so the
+    checkpoints are in its order (a recovery may move pos back, and they are
+    then taken again at earlier lines)."""
+    bound = min(common - _CHECKPOINT_LOOKAHEAD, offset - 1)
+    return bisect_right(checkpoints, bound, key=attrgetter("reach")) - 1
+
+
 @functools.lru_cache(maxsize=1)
-def _caret_lexer(text, offset):
-    lexer = _Lexer(text, stop=offset)
-    lexer.run()
-    return lexer
+def _caret_reading(text, offset):
+    """The reading (_CaretReading) of ``text`` up to code-point ``offset``
+    (a caret): the stop pass, read on past each lexer error before the
+    offset (_Lexer._read_on), resumed from the furthest usable checkpoint
+    of the stored readings (line starts from the reading whose text agrees
+    longest, when none has one). Its result is a full lex's, the recovered
+    reading included. It replaces the reading it resumed unless that one
+    got further (a later caret on the same text), which then stays too."""
+    global _CARET_READINGS
+    store = _CARET_READINGS
+    [base, common, at, reach] = [None, 0, -1, -1]
+    for reading in store:
+        agreed = _common_prefix_len(reading.lexer.src, text)
+        usable = _usable_checkpoint(reading.lexer.checkpoints, agreed, offset)
+        got = reading.lexer.checkpoints[usable].reach if usable >= 0 else -1
+        if base is None or (got, agreed) > (reach, common):
+            [base, common, at, reach] = [reading, agreed, usable, got]
+    if base is None:
+        line_starts = _line_starts(text)
+    else:
+        line_starts = _derived_line_starts(base.lexer.line_starts, text, common)
+    lexer = _Lexer(text, stop=offset, line_starts=line_starts)
+    lexer.checkpoints = []
+    lexer._next_line_start()
+    if at >= 0:
+        checkpoints = base.lexer.checkpoints
+        lexer._resume(base.lexer.tokens, checkpoints[at], checkpoints[: at + 1])
+    start = lexer.pos
+    reading = _CaretReading(lexer, lexer._read_on(), start)
+    # A debug field's "=" may have dropped every checkpoint the reading had
+    # (_drop_debug_equals): it then holds nothing to resume.
+    replaced = (
+        at >= 0
+        and lexer.checkpoints
+        and lexer.checkpoints[-1].reach >= base.lexer.checkpoints[-1].reach
+    )
+    kept = [r for r in store if r is not base] if replaced else list(store)
+    _CARET_READINGS = (reading, *kept[: _STORE_SIZE - 1])
+    return reading
 
 
 # One request asks for the word at one caret several times (the LSP's
-# ranges, base, cursor view): the buffer is lexed once.
+# ranges, base, cursor view): the buffer is read once.
 @functools.lru_cache(maxsize=8)
 def caret_context(text, offset):
     """``(context, resume, symbol)`` at code-point ``offset`` of ``text`` (a
@@ -1561,90 +1934,30 @@ def caret_context(text, offset):
     before it ends (0 when none), from which a word may start: a string's
     text never lexes as code again (``'''a-b'''``). ``symbol`` is whether the
     token of code ending at or holding the offset is a symbol
-    (caret_symbol_p)."""
-    lexer = _caret_lexer(text, offset)
-    if lexer.stop_context is None:
-        return None
-    return lexer.stop_context, lexer.closed_string_end, lexer.stop_symbol
+    (caret_symbol_p). The pass is _caret_reading's first."""
+    return _caret_reading(text, offset).first
 
 
-@functools.lru_cache(maxsize=1)
 def _recovered_lexer(text, offset):
     """``(lexer, resumed_at)``: the stop pass over ``text`` up to ``offset``,
     read on past each lexer error before the offset: the reader resumes just
     after the error, in the innermost f/t literal open there (every error
     lies in one), repeating until it reaches the offset, so the text after
     an error keeps its reading (a later line continuing a multi-line literal
-    stays in it). ``lexer`` is the last pass (the cached first pass itself
-    when it met no error), its tokens those through the caret, each error's
-    token replaced by a "recovered" token where it was met: text the error's
-    message, extra ``(error, kept)``, ``kept`` the number of literals and
-    fields (interpolated-start and field-start tokens not yet ended) still
-    open where lexing resumed, the innermost of them a literal (none:
-    top-level code). Every reader of the recovered tokens drops what the
-    lexer dropped by that count (drop_states), never by a rule
-    of its own. ``resumed_at`` is where the last pass resumed (0 when none).
-
-    The stack kept is the stopped pass's up to its innermost literal (the
-    fields above it dropped). An escaped literal refused at its own opening
-    (a bare " in ``f\\"a"``) is dropped too, with the fields above the next
-    one: resumed in, it would meet the same bare " again. The pass resumes
-    at the error's end, or where the last pass resumed when that is later
-    (an escaped literal's opening lies before it). Any other error not
-    ending past where its pass resumed drops the innermost literal kept as
-    well (none does today), so the reading always ends: each pass moves
-    forward or holds fewer literals.
+    stays in it). ``lexer`` is _caret_reading's after its last pass, its
+    tokens those through the caret, each error's token replaced by a
+    "recovered" token where it was met: text the error's message, extra
+    ``(error, kept)``, ``kept`` the number of literals and fields
+    (interpolated-start and field-start tokens not yet ended) still open
+    where lexing resumed, the innermost of them a literal (none: top-level
+    code). Every reader of the recovered tokens drops what the lexer dropped
+    by that count (drop_states), never by a rule of its own. ``resumed_at``
+    is where the last pass resumed (0 when none); what each pass keeps is
+    _Lexer._recover's.
     ``python -m lispy.word_boundary`` publishes this as its context step,
-    and each error's span as its refusals step.
-
-    Each pass is a new ``_Lexer`` over a copy of the stopped one's stack, so
-    the cached first pass (caret_context) is never changed."""
-    lexer = first = _caret_lexer(text, offset)
-    offset_of = source_offset(text)
-    resumed_at = 0
-    while lexer.stop_context is None:
-        # The error is the last token's: an "error" token, or a plain
-        # string carrying its own.
-        error = lexer.tokens[-1][3]
-        start = offset_of(error.lineno, error.offset - 1)
-        end = offset_of(error.end_lineno, error.end_offset - 1)
-        stack = list(lexer.stack)
-        while stack and isinstance(stack[-1], _FieldState):
-            stack.pop()
-        # A bare " refusing the escaped literal itself is placed at its
-        # opening quote (_escaped_error); any error not past where its pass
-        # resumed would be met again from there, so the literal goes too.
-        escaped = stack and stack[-1].escaped_in is not None
-        if stack and (
-            (escaped and stack[-1].quote_start == start) or end <= resumed_at
-        ):
-            stack.pop()
-            while stack and isinstance(stack[-1], _FieldState):
-                stack.pop()
-        resumed = _Lexer(text, stop=offset, locate=lexer.locate)
-        # One deepcopy, so a field's literal stays the literal on the stack.
-        resumed.stack = copy.deepcopy(stack)
-        # A field indexes its tokens (first, tail): copied off the cached
-        # first pass only, a resumed pass's own list being taken over, so k
-        # errors cost no k copies.
-        resumed.tokens = list(lexer.tokens) if lexer is first else lexer.tokens
-        resumed.tokens[-1] = [
-            error.msg,
-            "recovered",
-            {
-                "lineno": error.lineno,
-                "col_offset": error.offset - 1,
-                "end_lineno": error.end_lineno,
-                "end_col_offset": error.end_offset - 1,
-            },
-            (error, len(stack)),
-        ]
-        resumed.previous = lexer.previous
-        resumed.closed_string_end = lexer.closed_string_end
-        resumed.pos = resumed_at = max(end, resumed_at)
-        resumed.run()
-        lexer = resumed
-    return lexer, resumed_at
+    and each error's span as its refusals step."""
+    lexer = _caret_reading(text, offset).lexer
+    return lexer, lexer.resumed_at
 
 
 @functools.lru_cache(maxsize=8)
@@ -1662,6 +1975,16 @@ def _recovered_context(text, offset):
         max(lexer.closed_string_end, resumed_at),
         lexer.stop_symbol,
     )
+
+
+def _clear_caret_caches():
+    """Empty every caret cache and the store of caret readings, so the next
+    reading lexes from scratch."""
+    global _CARET_READINGS
+    _CARET_READINGS = ()
+    _caret_reading.cache_clear()
+    caret_context.cache_clear()
+    _recovered_context.cache_clear()
 
 
 def caret_symbol_p(line, col, before):
