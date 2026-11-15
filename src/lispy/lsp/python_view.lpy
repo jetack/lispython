@@ -2582,19 +2582,22 @@
    environments, or the module is plain (its first search dir is the
    root) while the root's list does not start with the root, having come
    from a file-link script alone (_environments), which the plain module's
-   sweep replaces.  No loop: after that sweep the open module has its
-   entry and the open plain module makes the list start with the root.
-   Not seen: a directory link created since the sweep that gives an
-   entry's outside dir a project spelling (lib -> /out/lib after the sweep
-   of scripts/a.lpy -> /out/lib/a.lpy), since only a walk finds it; the
-   next sweep (a save) respells it."
+   sweep replaces.  A file-link script whose entry names a dir outside the
+   project asks again on every open, since only a project walk learns that
+   a directory link made since gives that dir a project spelling (lib ->
+   /out/lib after the sweep of scripts/a.lpy -> /out/lib/a.lpy) and no file
+   event fires for one.  No loop: an open's sweep is the only cost, a sweep
+   never opens a document, and after it the open plain module makes the
+   list start with the root."
   (= [env-root dirs] (_module-environment lpy-path
                                           (module-names lpy-path :project-root project-root)))
   (if (and (!= (sub dirs 0) env-root)
-           (is-not (view-path project-root project-root lpy-path) None)
-           (!= (_real-dirs (.get (or file-environments {}) (osp.abspath lpy-path)))
-               (_real-dirs dirs)))
-      (return True))
+           (is-not (view-path project-root project-root lpy-path) None))
+      (do (= entry (.get (or file-environments {}) (osp.abspath lpy-path)))
+          (if (or (!= (_real-dirs entry) (_real-dirs dirs))
+                  (and (is-not entry None)
+                       (any ((_outside-p project-root d) for d in entry))))
+              (return True))))
   (if (not (search-environments project-root project-root {env-root dirs}))
       (return False))
   (if (not-in env-root environments)
