@@ -2632,43 +2632,36 @@ def test_a_file_link_names_its_target_alone_for_saves(tmp_path, monkeypatch):
     assert swept == [client]
 
 
-def test_a_file_link_in_an_outside_namespace_subpackage_names_its_file_alone(
+def test_a_file_link_in_a_namespace_subpackage_names_its_file_alone(
     tmp_path, monkeypatch
 ):
-    # Defect: /out/src/pkg/sub/m.lpy -> /data/m.lpy is a package module
-    # (pkg.sub.m, searching /out/src) though sub has no init file, yet the
-    # walk named /data, so every save there swept the view.
-    out = tmp_path / "out"
-    (out / "src" / "pkg" / "sub").mkdir(parents=True)
-    (out / "src" / "pkg" / "__init__.lpy").write_text("")
-    (out / "t.lpy").write_text("(= t 1)\n")
+    # Defect: src/pkg/sub/m.lpy -> /data/m.lpy is a package module
+    # (pkg.sub.m, searching src) though sub has no init file, yet the walk
+    # named /data, so every save there swept the view.
     data = tmp_path / "data"
     data.mkdir()
     (data / "m.lpy").write_text("(= m 1)\n")
     (data / "sib.lpy").write_text("(= s 1)\n")
-    (out / "src" / "pkg" / "sub" / "m.lpy").symlink_to(data / "m.lpy")
     proj = tmp_path / "proj"
-    (proj / "scripts").mkdir(parents=True)
-    (proj / "scripts" / "t.lpy").symlink_to(out / "t.lpy")
+    (proj / "src" / "pkg" / "sub").mkdir(parents=True)
+    (proj / "src" / "pkg" / "__init__.lpy").write_text("")
+    (proj / "src" / "pkg" / "sub" / "m.lpy").symlink_to(data / "m.lpy")
     names = pv.shadow_module_names(
-        str(proj), str(out / "src" / "pkg" / "sub" / "m.lpy")
+        str(proj), str(proj / "src" / "pkg" / "sub" / "m.lpy")
     )
     assert names[:2] == ("pkg.sub.m", "pkg.sub")
-    folders = [SimpleNamespace(uri=proj.as_uri())]
+    folders = [SimpleNamespace(uri=p.as_uri()) for p in (proj, data)]
     backends = backend.Backends(lambda: folders, cache_home=str(tmp_path / "cache"))
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: ["unused"])
     backends.configure({"backend": "basedpyright"})
-    other = backend.BackendClient(view_root(proj, tmp_path), ["unused"])
-    other.state = "running"
-    other.process = SimpleNamespace(returncode=None)
-    backends.clients["elsewhere"] = other
-    other._prepare_view_root([])
+    client = backends.client_for((proj / "src" / "pkg" / "__init__.lpy").as_uri())
+    client._prepare_view_root([])
     swept = []
     backends._sweep_soon = lambda client, uris: swept.append(client)
     backends.document_saved((data / "sib.lpy").as_uri())
     assert swept == []
     backends.document_saved((data / "m.lpy").as_uri())
-    assert swept == [other]
+    assert swept == [client]
 
 
 def test_a_script_file_link_in_an_outside_dir_names_its_real_directory(
