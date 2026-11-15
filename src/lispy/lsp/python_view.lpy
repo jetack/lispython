@@ -2216,10 +2216,10 @@
    directories a DAG of links makes it list.  Each path is its own module, so two paths to
    one file (a file symlink beside it) are both listed.  linked, when
    given, a set, gets the real path of every directory the walk enters
-   through a link and, for every .lpy it lists through a file link, the
-   real file of one in a regular package and the real directory of any
-   other (a script, which searches it): the places a save that changes a
-   listed file's shadow may be spelled by (Backends.document-saved)."
+   through a link and the real file of every .lpy it lists through a file
+   link: the places a save that changes a listed file's shadow may be
+   spelled by (Backends.document-saved).  A script's search dir is not
+   among them (its run mode is module-names', which _write-shadows asks)."
   (= found [])
   (= real-root (osp.realpath project-root))
   (= root-above (set [real-root]))
@@ -2263,18 +2263,11 @@
     (for filename in filenames
       (if (.endswith filename ".lpy")
           (do (= path (osp.join dirpath filename))
-              ;; A file link in a regular package is a module of it,
-              ;; searching its import root, so only the file is its own;
-              ;; any other is a script (package-module-p), whose run
-              ;; searches its real file's directory (module-names), so a
-              ;; module it requires there (/elsewhere/mac.lpy for /out/a.lpy
-              ;; -> /elsewhere/a.lpy) changes its shadow too.  A dirpath
-              ;; with no init file below a regular package is a module too,
-              ;; but naming its directory only sweeps more often.
+              ;; Only the file is named: whether it is a script, whose run
+              ;; searches its real file's directory, is module-names' rule
+              ;; (package-module-p), asked by _write-shadows, not here.
               (if (and (is-not linked None) (osp.islink path))
-                  (.add linked (ife (has-init-file dirpath)
-                                    (osp.realpath path)
-                                    (osp.dirname (osp.realpath path)))))
+                  (.add linked (osp.realpath path)))
               (.append found path)))))
   (if (and capped (not-in project-root _CAPPED-WALKS))
       (do (.add _CAPPED-WALKS project-root)
@@ -2299,9 +2292,10 @@
    a save sweeps this view (Backends.document-saved): the project root, the
    outside dirs the last sweep shadowed (outside-view-dir) and the real
    paths the links met in its walks of the project and of those dirs reach
-   (project-sources :linked: a directory link's directory, a package file
-   link's file, a script file link's directory), a frozenset replaced
-   whole by each sweep."
+   (project-sources :linked: a directory link's directory and a file
+   link's file), and the first search dir of each source that is a
+   script (its run's sys.path[0], module-names), a frozenset
+   replaced whole by each sweep."
   (def __init__ [self]
     (= self.save-paths (frozenset))
     (= self.sources {})
@@ -2725,6 +2719,15 @@
           (= (sub outside-names lpy-path)
              (shadow-module-names project-root lpy-path)))))
   (.update names-of outside-names)
+  ;; A source that is a script (package "") searches its first search dir,
+  ;; so a module it requires there changes its shadow: a save there sweeps
+  ;; too (a dir holding the project is no outside dir, so the project walk's
+  ;; scripts are named here as well).  A package module (a file link in a namespace
+  ;; subpackage of a regular package included) searches its import root and
+  ;; names only its file.
+  (for names in (.values names-of)
+    (if (and (== (sub names 1) "") (sub names 3))
+        (.add linked (osp.realpath (sub (sub names 3) 0)))))
   (= manifest.save-paths (frozenset linked))
   (= current (| (set sources) (set outside-names)))
   ;; None: a drop is due, so every entry is stale.
