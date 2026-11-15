@@ -1493,13 +1493,19 @@ def _parse_into(src, rst):
     (``_Interpolated``/``_Field``), which the lexer's tokens build in place,
     so any nesting parses in one pass with no recursion.
     """
-    return _parse_tokens(src, tokenize(src), [], rst)
+    stack = []
+    _parse_tokens(src, tokenize(src), stack, rst)
+    _check_all_closed(stack)
+    return rst
 
 
 def _parse_tokens(src, tokens, stack, rst, states=0):
-    """The loop of ``_parse_into``. A "recovered" token (caret_forms' tokens
-    only, ``states`` the literals and fields open outside them) drops the
-    entries of what the lexer dropped there (drop_states)."""
+    """The loop of ``_parse_into``, returning ``rst``: what is still open
+    when the tokens run out is left on ``stack``, for the caller to refuse
+    (_check_all_closed) or to read (parse_buffer). A "recovered" token
+    (caret_forms' tokens only, ``states`` the literals and fields open
+    outside them) drops the entries of what the lexer dropped there
+    (drop_states)."""
     while tokens:
         [t, tktype, position_info, extra] = tokens.popleft()
         if tktype in _LEXER_ONLY_TOKENS:
@@ -1618,7 +1624,6 @@ def _parse_tokens(src, tokens, stack, rst, states=0):
                 closed += 1
                 e = popped
             (stack[-1] if stack else rst).append(e)
-    _check_all_closed(stack)
     return rst
 
 
@@ -1977,10 +1982,172 @@ def _recovered_context(text, offset):
     )
 
 
+# parse_buffer's store: the parses (_BufferParse) of the last texts it read,
+# most recently read first, replaced whole by assignment as _CARET_READINGS
+# is: a parse lost to a concurrent request only costs a longer read.
+_BUFFER_PARSES = ()
+
+# parse(text, partial=True) as parse_buffer keeps it: ``forms`` its top-level
+# forms, ``spans`` each one's (start, end) offset in text, ``clean`` whether
+# it read text to its end with no error and nothing open, and ``tail`` the
+# sorted offsets of line starts from which text, read from a clean top-level
+# state, is whole top-level forms through a clean end: every column-0 form
+# start of a clean parse; past a form left open, those known from the text
+# it was read on from (no form is parsed there, since none ends).
+_BufferParse = namedtuple("_BufferParse", "text forms spans clean tail")
+
+
+def parse_buffer(src):
+    """``parse(src, partial=True)``'s forms (the same nodes, positions and
+    truncation at the first error), read on from the stored parse of the text
+    agreeing with src longest (the buffer's previous keystroke, its cursor
+    view's text): for readers of names and positions only.
+
+    ⚠️ The forms are shared with other calls and with the parses of earlier
+    texts, so never change them. A form kept from an earlier text holds that
+    text's source spans (an FStrExpr's _FieldText), which agree with src
+    there; never read such a span against src itself."""
+    global _BUFFER_PARSES
+    store = _BUFFER_PARSES
+    found = next((entry for entry in store if entry.text == src), None)
+    if found is None:
+        base = max(
+            store, key=lambda entry: _common_prefix_len(entry.text, src), default=None
+        )
+        found = _buffer_parse(src, base)
+    kept = [entry for entry in store if entry is not found]
+    _BUFFER_PARSES = (found, *kept[: _STORE_SIZE - 1])
+    return list(found.forms)
+
+
+def _buffer_parse(src, old):
+    """The _BufferParse of src, read on from ``old`` (None: from scratch).
+
+    The forms of old ending ``_CHECKPOINT_LOOKAHEAD`` before the first
+    character that differs are src's too: no token of them read further past
+    their end than that, and the character right after each, which a "["
+    gluing it would be, is old's. src is read on from the last one's end in a
+    clean top-level state, as parse reads on there (the comma rule asks only
+    whether the previous token is an opening, which no form ends with).
+
+    The edit is read up to r, the first line start of old lying that
+    lookahead inside the text after the edit (the common suffix) that is a
+    column-0 form start or a ``tail`` offset: b1 in src. src cut at b1 lexes
+    as src does up to there, since no token runs over a line break but a
+    string or an f/t literal, and lexing ending in one (an error, an open
+    field) is read on to the end of src. With no error before b1:
+
+    - nothing open at b1 and r the start of old's form Fj, on the line b1 is
+      on: src from b1 is old from r, read from a clean top-level state in
+      both, at the same line and column, so the forms from Fj on and how the
+      parse ends are old's;
+    - a bracket open at b1 and r in old's tail: the text from b1 is whole
+      forms, which nest inside that bracket and never close it, so no form
+      ends past b1 and the parse ends in an error;
+    - otherwise src is read on to its end, as it is with no r."""
+    line_starts = _line_starts(src)
+    if old is None:
+        return _read_rest(src, line_starts, (), (), 0)
+    text = old.text
+    common = _common_prefix_len(text, src)
+    suffix = min(
+        _common_prefix_len(text[::-1], src[::-1]), min(len(text), len(src)) - common
+    )
+    delta = len(src) - len(text)
+    k = 0
+    while k < len(old.forms) and old.spans[k][1] + _CHECKPOINT_LOOKAHEAD <= common:
+        k += 1
+    [forms, spans] = [old.forms[:k], old.spans[:k]]
+    start = spans[-1][1] if k else 0
+    bound = len(text) - suffix + _CHECKPOINT_LOOKAHEAD
+    j = next(
+        (
+            i
+            for i in range(k, len(old.forms))
+            if old.spans[i][0] >= bound and old.forms[i].col_offset == 0
+        ),
+        None,
+    )
+    t = bisect_left(old.tail, bound)
+    ends = [*([] if j is None else [old.spans[j][0]]), *old.tail[t : t + 1]]
+    if not ends:
+        return _read_rest(src, line_starts, forms, spans, start)
+    r = min(ends)
+    b1 = r + delta
+    line = bisect_right(line_starts, b1)
+    [region, stack, lexing, failed] = _read_forms(
+        src[:b1], start, [*line_starts[:line], b1 + 1]
+    )
+    if not failed and not lexing:
+        forms = (*forms, *region)
+        spans = (*spans, *_form_spans(region, line_starts))
+        tail = tuple(at + delta for at in old.tail[t:] if at >= r)
+        if not stack and j is not None and old.spans[j][0] == r:
+            if old.forms[j].lineno == line:
+                forms = (*forms, *old.forms[j:])
+                spans = (*spans, *((a + delta, b + delta) for a, b in old.spans[j:]))
+                return _buffer_entry(src, forms, spans, old.clean, tail)
+        elif old.tail[t : t + 1] == (r,) and any(
+            type(entry) in _OPENERS for entry in stack
+        ):
+            return _buffer_entry(src, forms, spans, False, tail)
+    [forms, spans] = [old.forms[:k], old.spans[:k]]
+    return _read_rest(src, line_starts, forms, spans, start)
+
+
+def _read_forms(src, start, line_starts):
+    """``(forms, stack, lexer stack, failed)``: what parse(src, partial=True)
+    reads from offset ``start`` of src on, from a clean top-level state, its
+    forms, what is open at the end (the parser's and the lexer's), and
+    whether it met an error (whose forms are those before it)."""
+    lexer = _Lexer(src, line_starts=line_starts)
+    lexer.pos = start
+    [forms, stack] = [[], []]
+    token = _PARTIAL.set(True)
+    try:
+        _parse_tokens(src, deque(lexer.run()), stack, forms)
+    except Exception:
+        return [forms, stack, lexer.stack, True]
+    finally:
+        _PARTIAL.reset(token)
+    return [forms, stack, lexer.stack, False]
+
+
+def _read_rest(src, line_starts, forms, spans, start):
+    """The _BufferParse of src whose ``forms`` (``spans``) end at ``start``,
+    the rest read on from there to the end."""
+    [rest, stack, _, failed] = _read_forms(src, start, line_starts)
+    forms = (*forms, *rest)
+    spans = (*spans, *_form_spans(rest, line_starts))
+    return _buffer_entry(src, forms, spans, not failed and not stack, ())
+
+
+def _buffer_entry(src, forms, spans, clean, tail):
+    """The _BufferParse: a clean parse's tail is its column-0 form starts."""
+    if clean:
+        tail = tuple(
+            span[0] for form, span in zip(forms, spans) if form.col_offset == 0
+        )
+    return _BufferParse(src, forms, spans, clean, tail)
+
+
+def _form_spans(forms, line_starts):
+    """The (start, end) offset of each of ``forms`` in the text of
+    ``line_starts``."""
+    return [
+        (
+            line_starts[form.lineno - 1] + form.col_offset,
+            line_starts[form.end_lineno - 1] + form.end_col_offset,
+        )
+        for form in forms
+    ]
+
+
 def _clear_caret_caches():
-    """Empty every caret cache and the store of caret readings, so the next
-    reading lexes from scratch."""
-    global _CARET_READINGS
+    """Empty every caret cache, the store of caret readings and
+    parse_buffer's, so the next reading lexes from scratch."""
+    global _BUFFER_PARSES, _CARET_READINGS
+    _BUFFER_PARSES = ()
     _CARET_READINGS = ()
     _caret_reading.cache_clear()
     caret_context.cache_clear()
@@ -2052,7 +2219,10 @@ def caret_forms(line, col, before, start, states, closer):
     tokens.append([closer, "closing", at, None])
     token = _PARTIAL.set(True)
     try:
-        return _parse_tokens(text, tokens, [], [], states)
+        stack = []
+        forms = _parse_tokens(text, tokens, stack, [], states)
+        _check_all_closed(stack)
+        return forms
     except Exception:
         return None
     finally:
