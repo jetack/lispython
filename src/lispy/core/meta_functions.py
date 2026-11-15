@@ -7,16 +7,21 @@ from lispy.core.nodes import atom_text
 
 
 def builtin(name):
-    """The generated code's form for the builtin NAME, read from a function's
-    __builtins__, never by a global lookup: the user module can rebind a global
-    name (or make it a macro), while a function's __builtins__ is the dict an
-    import statement reads."""
+    """The generated code's form for the builtin NAME, read from an unstarted
+    generator's frame (f_builtins), never by a global lookup: the user module
+    can rebind a global name (or make it a macro), while the frame's f_builtins
+    is the dict an import statement reads.  The frame binds no name, and
+    function.__builtins__ does not exist on PyPy."""
     return Paren(
         Symbol("sub"),
         Paren(
             Symbol("."),
-            Paren(Symbol("lambda"), Bracket(), Constant("0")),
-            Symbol("__builtins__"),
+            Paren(
+                Symbol("."),
+                Paren(Paren(Symbol("lambda"), Bracket(), Paren(Symbol("yield")))),
+                Symbol("gi-frame"),
+            ),
+            Symbol("f-builtins"),
         ),
         name,
     )
