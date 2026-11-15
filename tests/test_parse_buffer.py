@@ -1,7 +1,9 @@
 """parse_buffer reads a text on from the stored parse of an earlier one: its
 forms must be parse(text, partial=True)'s after any edit."""
 
+import gc
 import random
+import types
 from pathlib import Path
 
 import pytest
@@ -44,7 +46,8 @@ STEPS = 200
 
 def shape(forms):
     """Every node of forms as plain values (type, position, plain fields),
-    walked iteratively: never a node itself, whose repr is costly."""
+    walked iteratively: never a node itself, whose repr is costly. A
+    field's source text is left out: parse_buffer keeps none."""
     out = []
     stack = list(reversed(forms))
     while stack:
@@ -52,6 +55,8 @@ def shape(forms):
         record = [type(node).__name__]
         children = []
         for key, value in sorted(vars(node).items()):
+            if key == "_expr_text":
+                continue
             if isinstance(value, Node):
                 children.append(value)
             elif isinstance(value, (list, tuple)):
@@ -178,3 +183,43 @@ def test_forms_read_on_past_open_forms_keep_their_place(paths):
     for text in texts:
         assert shape(read(text)) == shape(parser.parse(text, partial=True)), text
     assert counts["open"] >= 1, counts
+
+
+def test_the_store_holds_no_text_but_its_own(paths):
+    """The forms parse_buffer keeps hold no other text than its entries':
+    a field's source span would hold the whole text it was read from (a
+    region's cut text, an earlier keystroke's), one more per edit site."""
+    read, _ = paths
+    text = "".join(f'(def f{i} [x]\n  (print f"{{x}} {i}"))\n' for i in range(60))
+    for site in range(30, 60):
+        at = text.index(f'(print f"{{x}} {site}')
+        text = text[:at] + "y " + text[at:]
+        read(text)
+    own = {id(entry.text) for entry in parser._BUFFER_PARSES}
+    texts = []
+    seen = {id(parser._BUFFER_PARSES)}
+    stack = [parser._BUFFER_PARSES]
+    while stack:
+        for obj in gc.get_referents(stack.pop()):
+            if id(obj) in seen or isinstance(obj, (type, types.ModuleType)):
+                continue
+            seen.add(id(obj))
+            if isinstance(obj, str):
+                if len(obj) > 200 and id(obj) not in own:
+                    texts.append(len(obj))
+            else:
+                stack.append(obj)
+    assert texts == []
+
+
+def test_a_fallback_keeps_the_forms_known_past_the_edit(paths):
+    """A keystroke read to the end (here an open string) keeps the starts of
+    the whole forms after the edit, so the next one, closing the string
+    inside a form left open, reads only up to them."""
+    read, counts = paths
+    text = "".join(f"(def f{i} [x]\n  (g x))\n" for i in range(20))
+    at = text.index("(def f10")
+    for typed in ["", '(p "', '(p "h"']:
+        edited = text[:at] + typed + text[at:]
+        assert shape(read(edited)) == shape(parser.parse(edited, partial=True))
+    assert counts == {"suffix": 0, "open": 1, "full": 2}, counts

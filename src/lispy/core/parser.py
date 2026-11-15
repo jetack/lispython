@@ -1453,6 +1453,10 @@ def _check_all_closed(stack):
 
 # Set while parse(..., partial=True) runs: version gates are skipped.
 _PARTIAL = contextvars.ContextVar("lispy_partial_parse", default=False)
+# Cleared while parse_buffer reads: a field keeps no source text then
+# (its expr_text is ""), since a _FieldText holds the whole text it was
+# read from, and the forms parse_buffer keeps outlive that text.
+_FIELD_TEXTS = contextvars.ContextVar("lispy_field_texts", default=True)
 
 
 def parse(src, partial=False):
@@ -1992,8 +1996,9 @@ _BUFFER_PARSES = ()
 # it read text to its end with no error and nothing open, and ``tail`` the
 # sorted offsets of line starts from which text, read from a clean top-level
 # state, is whole top-level forms through a clean end: every column-0 form
-# start of a clean parse; past a form left open, those known from the text
-# it was read on from (no form is parsed there, since none ends).
+# start of a clean parse; of any other, those known past the edit from the
+# text it was read on from (past a form left open no form is parsed, since
+# none ends there, and past an error none is read).
 _BufferParse = namedtuple("_BufferParse", "text forms spans clean tail")
 
 
@@ -2004,9 +2009,10 @@ def parse_buffer(src):
     view's text): for readers of names and positions only.
 
     ⚠️ The forms are shared with other calls and with the parses of earlier
-    texts, so never change them. A form kept from an earlier text holds that
-    text's source spans (an FStrExpr's _FieldText), which agree with src
-    there; never read such a span against src itself."""
+    texts, so never change them. A field's FStrExpr keeps no source text
+    (its expr_text is ""), because a kept form would otherwise hold the
+    whole text it was read from alive after that text left the store: no
+    reader of names and positions reads it."""
     global _BUFFER_PARSES
     store = _BUFFER_PARSES
     found = next((entry for entry in store if entry.text == src), None)
@@ -2069,9 +2075,12 @@ def _buffer_parse(src, old):
         None,
     )
     t = bisect_left(old.tail, bound)
+    # The tail past the edit stays src's: its text and the line break
+    # before each start are unchanged.
+    tail = tuple(at + delta for at in old.tail[t:])
     ends = [*([] if j is None else [old.spans[j][0]]), *old.tail[t : t + 1]]
     if not ends:
-        return _read_rest(src, line_starts, forms, spans, start)
+        return _read_rest(src, line_starts, forms, spans, start, tail)
     r = min(ends)
     b1 = r + delta
     line = bisect_right(line_starts, b1)
@@ -2081,7 +2090,6 @@ def _buffer_parse(src, old):
     if not failed and not lexing:
         forms = (*forms, *region)
         spans = (*spans, *_form_spans(region, line_starts))
-        tail = tuple(at + delta for at in old.tail[t:] if at >= r)
         if not stack and j is not None and old.spans[j][0] == r:
             if old.forms[j].lineno == line:
                 forms = (*forms, *old.forms[j:])
@@ -2092,7 +2100,7 @@ def _buffer_parse(src, old):
         ):
             return _buffer_entry(src, forms, spans, False, tail)
     [forms, spans] = [old.forms[:k], old.spans[:k]]
-    return _read_rest(src, line_starts, forms, spans, start)
+    return _read_rest(src, line_starts, forms, spans, start, tail)
 
 
 def _read_forms(src, start, line_starts):
@@ -2103,23 +2111,25 @@ def _read_forms(src, start, line_starts):
     lexer = _Lexer(src, line_starts=line_starts)
     lexer.pos = start
     [forms, stack] = [[], []]
-    token = _PARTIAL.set(True)
+    [token, texts] = [_PARTIAL.set(True), _FIELD_TEXTS.set(False)]
     try:
         _parse_tokens(src, deque(lexer.run()), stack, forms)
     except Exception:
         return [forms, stack, lexer.stack, True]
     finally:
+        _FIELD_TEXTS.reset(texts)
         _PARTIAL.reset(token)
     return [forms, stack, lexer.stack, False]
 
 
-def _read_rest(src, line_starts, forms, spans, start):
+def _read_rest(src, line_starts, forms, spans, start, tail=()):
     """The _BufferParse of src whose ``forms`` (``spans``) end at ``start``,
-    the rest read on from there to the end."""
+    the rest read on from there to the end; ``tail`` its tail offsets
+    known past the edit."""
     [rest, stack, _, failed] = _read_forms(src, start, line_starts)
     forms = (*forms, *rest)
     spans = (*spans, *_form_spans(rest, line_starts))
-    return _buffer_entry(src, forms, spans, not failed and not stack, ())
+    return _buffer_entry(src, forms, spans, not failed and not stack, tail)
 
 
 def _buffer_entry(src, forms, spans, clean, tail):
@@ -2584,7 +2594,9 @@ class _Field:
         if data["debug"] is not None:
             [end, self.debug] = [data["debug"], src[data["debug"] : end]]
             self.echo = data["echo"]
-        self.expr_text = _FieldText(src, data["start"], end)
+        self.expr_text = (
+            _FieldText(src, data["start"], end) if _FIELD_TEXTS.get() else ""
+        )
 
     def node(self, end):
         conversion = self.conversion
