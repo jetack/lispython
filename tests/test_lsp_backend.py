@@ -2667,9 +2667,10 @@ def test_a_file_link_in_a_namespace_subpackage_names_its_file_alone(
 def test_a_script_file_link_to_a_dir_holding_the_project_names_that_dir(
     tmp_path, monkeypatch
 ):
-    # Defect: proj/scripts/t.lpy -> /work/t.lpy (proj under /work) is a
-    # script searching /work, which is no outside dir (it holds the
-    # project), so a save of /work/mac.lpy swept nothing.
+    # proj/scripts/t.lpy -> /work/t.lpy (proj under /work) is a script
+    # searching /work, which is no outside dir (it holds the project): its
+    # search dir must reach save-paths through the names, not the outside
+    # dirs, or a save of /work/mac.lpy sweeps nothing.
     work = tmp_path / "work"
     proj = work / "proj"
     (proj / "scripts").mkdir(parents=True)
@@ -2691,6 +2692,35 @@ def test_a_script_file_link_to_a_dir_holding_the_project_names_that_dir(
     backends._sweep_soon = lambda client, uris: swept.append(client)
     backends.document_saved((work / "mac.lpy").as_uri())
     assert swept == [other]
+
+
+def test_a_project_scripts_search_dir_is_named_before_the_outside_walks(
+    tmp_path, monkeypatch
+):
+    # Defect: a script's search dir joined save-paths only after the outside
+    # dirs' walks, so a first sweep ignored a save there while they ran.
+    work = tmp_path / "work"
+    proj = work / "proj"
+    out = tmp_path / "out"
+    (proj / "scripts").mkdir(parents=True)
+    out.mkdir()
+    (work / "t.lpy").write_text("(require mac)\n")
+    (out / "u.lpy").write_text("(= u 1)\n")
+    (proj / "scripts" / "t.lpy").symlink_to(work / "t.lpy")
+    (proj / "scripts" / "u.lpy").symlink_to(out / "u.lpy")
+    client = backend.BackendClient(view_root(proj, tmp_path), ["unused"])
+    seen = []
+    walk = pv.project_sources
+
+    def recording(directory, **kwargs):
+        if directory == str(out):
+            seen.append(set(client.manifest.save_paths))
+        return walk(directory, **kwargs)
+
+    monkeypatch.setattr(pv, "project_sources", recording)
+    client._prepare_view_root([])
+    assert len(seen) == 1
+    assert str(work) in seen[0]
 
 
 def test_a_script_file_link_in_an_outside_dir_names_its_real_directory(
