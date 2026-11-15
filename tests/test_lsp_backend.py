@@ -2478,6 +2478,8 @@ def test_saving_an_outside_source_sweeps_the_view_that_shadows_it(
         client.process = SimpleNamespace(returncode=None)
     swept = []
     backends._sweep_soon = lambda client, uris: swept.append(client)
+    # The macro epoch check of the other view runs in a task; not under test.
+    backends._schedule = lambda coroutine: coroutine.close()
     backends.document_saved((out / "sib.lpy").as_uri())
     assert swept == [clients[0]]
     # A file new since the sweep (no shadow yet), and one saved through
@@ -2790,10 +2792,17 @@ def test_saving_a_macro_module_another_folder_requires_sweeps_the_view(
     assert not any(pv.below_p(real, place) for place in client.manifest.save_paths)
     shadow = pathlib.Path(client.view_root.path) / "main.py"
     assert "y = first" in shadow.read_text()
-    mac.write_text("(defmacro m [] (return 'second))\n")
     swept = []
     backends._sweep_soon = lambda target, uris: swept.append(target)
-    backends.document_saved(mac.as_uri())
+
+    async def save():
+        backends.document_saved(mac.as_uri())
+        await asyncio.gather(*backends._tasks)
+
+    asyncio.run(save())
+    assert swept == []
+    mac.write_text("(defmacro m [] (return 'second))\n")
+    asyncio.run(save())
     assert swept == [client]
     client._prepare_view_root([])
     assert "y = second" in shadow.read_text()

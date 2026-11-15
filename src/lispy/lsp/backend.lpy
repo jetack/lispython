@@ -1551,9 +1551,10 @@
      save), and a sweep (_sweep-soon) of every other backend whose view
      may shadow the file at its real path (ShadowManifest.save-paths: its
      project, a nested workspace folder's file included, its outside dirs
-     and the targets of the links its walks met), or that holds a shadow
-     compiled under another macro epoch (a saved macro module may lie
-     outside every view's save-paths).  Call on the loop."
+     and the targets of the links its walks met), and, in a task, of every
+     other one holding a shadow compiled under another macro epoch (a saved
+     macro module may lie outside every view's save-paths).  Call on the
+     loop."
     (try
       (= client (._existing self lpy-uri))
       (if (and (is-not client None) (or client.running client.starting))
@@ -1569,22 +1570,38 @@
       ;; its next sweep.  By directory where one is shadowed whole, not by
       ;; source: a new file there has no shadow yet, and the real path
       ;; matches whatever spelling the editor saved it through.
-      ;; A save of a macro module a shadow required from outside that view's
-      ;; save-paths (another folder on sys.path) moves the macro epoch, and
-      ;; the shadows compiled under the old one are stale, so every view
-      ;; holding one sweeps.
       (= path (to-fs-path lpy-uri))
       (if (is-not path None)
           (do (= real (osp.realpath path))
-              (= now (macro-epoch))
+              (= stale [])
               (for other in (list (.values self.clients))
-                (if (and (is-not other client)
-                         (or (any ((below-p real place)
-                                   for place in other.manifest.save-paths))
-                             (.outdated-p other.manifest now)))
-                    (._sweep-soon self other [])))))
+                (if (is other client)
+                    (continue))
+                (if (any ((below-p real place) for place in other.manifest.save-paths))
+                    (._sweep-soon self other [])
+                    (if (and (or other.running other.starting) other.manifest.sources)
+                        (.append stale other))))
+              ;; A save of a macro module a shadow required from outside
+              ;; that view's save-paths (another folder on sys.path) moves
+              ;; the macro epoch, and the shadows compiled under the old
+              ;; one are stale.  The epoch read stats every tracked file
+              ;; and may drop modules, so it runs off the loop.
+              (if stale
+                  (._schedule self (._sweep-outdated self stale)))))
       (except [Exception]
         (.exception logger "lispython LSP: backend save failed for %s" lpy-uri))))
+
+  (async-def _sweep-outdated [self clients]
+    "Sweep (_sweep-soon) each of clients whose manifest holds a shadow
+     compiled under another macro epoch than the one now, which is read off
+     the loop (macro_modules.epoch).  A failure is logged."
+    (try
+      (= now (await (asyncio.to-thread macro-epoch)))
+      (for other in clients
+        (if (.outdated-p other.manifest now)
+            (._sweep-soon self other [])))
+      (except [Exception]
+        (.exception logger "lispython LSP: macro epoch sweep failed"))))
 
   (def files-changed [self lpy-uris]
     "Files that name the modules of documents lpy-uris changed (a module
