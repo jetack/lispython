@@ -3040,6 +3040,28 @@ def test_an_opened_file_link_sweeps_again_after_a_directory_link_spells_its_dir(
     )
     pv.write_shadows(str(proj), view, manifest=manifest)
     assert manifest.file_environments[str(link)][0] == str(proj / "lib")
+    assert manifest.environments[str(proj / "scripts")][0] == str(proj / "lib")
+    assert not pv.new_environment_p(
+        str(proj),
+        manifest.environments,
+        str(link),
+        file_environments=manifest.file_environments,
+    )
+
+
+def test_an_opened_file_link_into_a_dir_holding_the_project_does_not_sweep_again(
+    tmp_path,
+):
+    # Defect: a dir holding the project never gets a project spelling, so
+    # sweeping on every open for it is a sweep for nothing.
+    (tmp_path / "t.lpy").write_text("(= t 1)\n")
+    proj = tmp_path / "proj"
+    (proj / "scripts").mkdir(parents=True)
+    link = proj / "scripts" / "t.lpy"
+    link.symlink_to(tmp_path / "t.lpy")
+    manifest = pv.ShadowManifest()
+    pv.write_shadows(str(proj), str(tmp_path / "view"), manifest=manifest)
+    assert manifest.file_environments[str(link)] == (str(tmp_path),)
     assert not pv.new_environment_p(
         str(proj),
         manifest.environments,
