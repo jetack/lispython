@@ -3014,6 +3014,62 @@ def test_an_opened_respelled_file_link_does_not_sweep_again(tmp_path):
     )
 
 
+def test_an_opened_file_link_sweeps_again_after_a_directory_link_spells_its_dir(
+    tmp_path,
+):
+    # Defect: a directory link made after the sweep gives the entry's outside
+    # dir a project spelling, but the real paths still agree and no file
+    # event fires for a directory link, so the open never swept again.
+    out = tmp_path / "out" / "lib"
+    out.mkdir(parents=True)
+    (out / "a.lpy").write_text("(= a 1)\n")
+    proj = tmp_path / "proj"
+    (proj / "scripts").mkdir(parents=True)
+    link = proj / "scripts" / "a.lpy"
+    link.symlink_to(out / "a.lpy")
+    manifest = pv.ShadowManifest()
+    view = str(tmp_path / "view")
+    pv.write_shadows(str(proj), view, manifest=manifest)
+    assert manifest.file_environments[str(link)] == (str(out),)
+    (proj / "lib").symlink_to(out)
+    assert pv.new_environment_p(
+        str(proj),
+        manifest.environments,
+        str(link),
+        file_environments=manifest.file_environments,
+    )
+    pv.write_shadows(str(proj), view, manifest=manifest)
+    assert manifest.file_environments[str(link)][0] == str(proj / "lib")
+    assert manifest.environments[str(proj / "scripts")][0] == str(proj / "lib")
+    assert not pv.new_environment_p(
+        str(proj),
+        manifest.environments,
+        str(link),
+        file_environments=manifest.file_environments,
+    )
+
+
+def test_an_opened_file_link_into_a_dir_holding_the_project_does_not_sweep_again(
+    tmp_path,
+):
+    # Defect: a dir holding the project never gets a project spelling, so
+    # sweeping on every open for it is a sweep for nothing.
+    (tmp_path / "t.lpy").write_text("(= t 1)\n")
+    proj = tmp_path / "proj"
+    (proj / "scripts").mkdir(parents=True)
+    link = proj / "scripts" / "t.lpy"
+    link.symlink_to(tmp_path / "t.lpy")
+    manifest = pv.ShadowManifest()
+    pv.write_shadows(str(proj), str(tmp_path / "view"), manifest=manifest)
+    assert manifest.file_environments[str(link)] == (str(tmp_path),)
+    assert not pv.new_environment_p(
+        str(proj),
+        manifest.environments,
+        str(link),
+        file_environments=manifest.file_environments,
+    )
+
+
 def test_an_opened_file_link_with_no_environment_sweeps_again(tmp_path):
     # Defect: an open asks only for its directory's environment, so a root
     # file link opened before any sweep saw it is analysed under the
@@ -3029,7 +3085,9 @@ def test_an_opened_file_link_with_no_environment_sweeps_again(tmp_path):
     manifest = pv.ShadowManifest()
     pv.write_shadows(str(proj), str(tmp_path / "view"), manifest=manifest)
     assert manifest.file_environments == {path: (str(out),)}
-    assert not pv.new_environment_p(
+    # An entry outside the project sweeps on each open: only a walk finds a
+    # directory link made later that spells it.
+    assert pv.new_environment_p(
         str(proj),
         manifest.environments,
         path,

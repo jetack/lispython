@@ -1084,7 +1084,9 @@
      document's search
      environment is one the view's config may lack (new-environment-p), so
      the backend must sweep again (saved) to analyse it under its own
-     search dirs: one the last finished sweep's manifest lacks, or any
+     search dirs: one the last finished sweep's manifest lacks, a file-link
+     script's entry naming a dir outside the project and not holding it that a
+     directory link made since may spell, or any
      while a sweep runs, since that sweep read the open documents before
      this one and writes the manifest without it.  An idle backend's start
      sweeps with it.  Call on the loop."
