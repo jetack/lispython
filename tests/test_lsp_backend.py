@@ -2664,6 +2664,35 @@ def test_a_file_link_in_a_namespace_subpackage_names_its_file_alone(
     assert swept == [client]
 
 
+def test_a_script_file_link_to_a_dir_holding_the_project_names_that_dir(
+    tmp_path, monkeypatch
+):
+    # Defect: proj/scripts/t.lpy -> /work/t.lpy (proj under /work) is a
+    # script searching /work, which is no outside dir (it holds the
+    # project), so a save of /work/mac.lpy swept nothing.
+    work = tmp_path / "work"
+    proj = work / "proj"
+    (proj / "scripts").mkdir(parents=True)
+    (work / "t.lpy").write_text("(require mac)\n")
+    (work / "mac.lpy").write_text("(defmacro m [] 1)\n")
+    (proj / "scripts" / "t.lpy").symlink_to(work / "t.lpy")
+    names = pv.shadow_module_names(str(proj), str(proj / "scripts" / "t.lpy"))
+    assert names[1] == "" and names[3][0] == str(work)
+    folders = [SimpleNamespace(uri=proj.as_uri())]
+    backends = backend.Backends(lambda: folders, cache_home=str(tmp_path / "cache"))
+    monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: ["unused"])
+    backends.configure({"backend": "basedpyright"})
+    other = backend.BackendClient(view_root(proj, tmp_path), ["unused"])
+    other.state = "running"
+    other.process = SimpleNamespace(returncode=None)
+    backends.clients["elsewhere"] = other
+    other._prepare_view_root([])
+    swept = []
+    backends._sweep_soon = lambda client, uris: swept.append(client)
+    backends.document_saved((work / "mac.lpy").as_uri())
+    assert swept == [other]
+
+
 def test_a_script_file_link_in_an_outside_dir_names_its_real_directory(
     tmp_path, monkeypatch
 ):
