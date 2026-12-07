@@ -1610,10 +1610,11 @@ def test_a_kept_answer_offers_what_a_fresh_request_does(
     backend_requests.sent.clear()
     answer_at(source.format(first))
     reused = ranked(answer_at(source.format(then)).items)
-    asked = 2 if per_word else 1
-    assert len(backend_requests.sent) == asked
+    sent = len(backend_requests.sent)
     server.completion_cache.invalidate()
     fresh = ranked(answer_at(source.format(then)).items)
-    assert len(backend_requests.sent) == asked + 1
     assert expected <= {label for label, _ in fresh}
     assert reused == fresh
+    # The second word was answered from the kept one, except under ty.
+    assert sent == (2 if per_word else 1)
+    assert len(backend_requests.sent) == sent + 1

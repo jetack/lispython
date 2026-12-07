@@ -3252,32 +3252,30 @@ def test_pyrefly_takes_search_path_from_a_directory_config_only(tmp_path):
 
 def _ty_error_names(tmp_path, root_text, nested_text=None):
     # The sorted rule names of the errors `ty check` reports on
-    # proj/scripts/a.py, under a proj/ty.toml [environment] of the
+    # proj/my scripts/a.py, under a proj/ty.toml [environment] of the
     # interpreter, no first-party root and root_text, and nested_text as
-    # proj/scripts/ty.toml (none when None); {lib} in either is out/lib.
+    # proj/my scripts/ty.toml (none when None); {lib} in either is out/lib.
     # a.py imports helper (only out/lib holds it), adds a str to helper.X
     # (an int: an error only when the import resolved) and assigns a str to
-    # an int (an error unless a config read for a.py turns it off).
+    # an int (an error unless a config read for a.py turns it off).  The
+    # directory's name holds a space, as ty prints it in each line.
     proj = tmp_path / "proj"
-    (proj / "scripts").mkdir(parents=True)
+    scripts = proj / "my scripts"
+    scripts.mkdir(parents=True)
     lib = tmp_path / "out" / "lib"
     lib.mkdir(parents=True)
     (lib / "helper.py").write_text("X = 1\n")
-    (proj / "scripts" / "a.py").write_text(
-        'import helper\nhelper.X + ""\nY: int = ""\n'
-    )
+    (scripts / "a.py").write_text('import helper\nhelper.X + ""\nY: int = ""\n')
     (proj / "ty.toml").write_text(
         f"[environment]\npython = {json.dumps(sys.executable)}\nroot = []\n"
         + root_text.format(lib=json.dumps(str(lib)))
     )
     if nested_text is not None:
-        (proj / "scripts" / "ty.toml").write_text(
-            nested_text.format(lib=json.dumps(str(lib)))
-        )
+        (scripts / "ty.toml").write_text(nested_text.format(lib=json.dumps(str(lib))))
     found = subprocess.run(
         [backend.backend_argv("ty")[0], "check", "--project", str(proj)]
         + ["--output-format", "concise", "--color", "never"]
-        + [str(proj / "scripts" / "a.py")],
+        + [str(scripts / "a.py")],
         cwd=proj,
         capture_output=True,
         text=True,
@@ -3296,7 +3294,6 @@ def test_ty_has_no_per_directory_search_path(tmp_path):
     # nested ty.toml (astral-sh/ty#2034, #819), and [[overrides]] takes no
     # environment, so every module gets the view root's one search list and
     # ShadowManifest.environments goes unused under ty.
-    # The directories hold a space, as a user's temporary directory may.
     # Control: with no search path the import is unresolved, which proves
     # import-not-found is ty's name for it.
     assert _ty_error_names(tmp_path / "no search path", "") == [
