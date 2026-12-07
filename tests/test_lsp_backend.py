@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from lsprotocol import types as lsp
 from pygls.lsp.client import LanguageClient
 
 import lispy  # noqa: F401  (registers the .lpy importer)
-from tests.lsp_backends import REAL_BACKENDS
+from tests.lsp_backends import REAL_BACKENDS, SEARCH_ENVIRONMENT_BACKENDS
 
 backend = importlib.import_module("lispy.lsp.backend")
 pv = importlib.import_module("lispy.lsp.python_view")
@@ -1204,13 +1205,20 @@ def real_hover(loop, real, source, word, nth=0):
     return answer.contents.value
 
 
+SYNCED_HOVERS = {"ty": ("<module 'os.path'>", "```python\nLiteralString\n```")}
+
+
 def test_real_backend_analyses_the_synced_text(loop, real):
     # Defect: the text a request carries never reaches the backend (didOpen
     # or didChange missing), so it answers for the file on disk, (= y 1).
+    # ty shows a module as its repr and a value as its type alone.
+    module, value = SYNCED_HOVERS.get(
+        real[0].name, ("path: Module", "sep: LiteralString")
+    )
     path_hover = real_hover(loop, real, "(import os)\n(= x os.path)", "path")
-    assert "path: Module" in path_hover
+    assert module in path_hover
     sep_hover = real_hover(loop, real, "(import os)\n(= x os.sep)", "sep")
-    assert "sep: LiteralString" in sep_hover
+    assert value in sep_hover
 
 
 def test_real_backend_resolves_a_sibling_lpy_module(loop, real):
@@ -1487,7 +1495,7 @@ def test_real_backend_follows_a_config_a_save_changed(project, tmp_path, name):
     assert after == [lsp.DiagnosticSeverity.Error]
 
 
-@pytest.mark.parametrize("name", list(REAL_BACKENDS))
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
 def test_real_backend_searches_a_script_directory_only_for_its_files(
     project, tmp_path, name
 ):
@@ -2285,7 +2293,7 @@ def test_a_script_directory_linked_out_searches_its_view(tmp_path):
     }
 
 
-@pytest.mark.parametrize("name", list(REAL_BACKENDS))
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
 def test_real_backend_resolves_a_sibling_in_a_script_directory_linked_out(
     tmp_path, name
 ):
@@ -3242,6 +3250,77 @@ def test_pyrefly_takes_search_path_from_a_directory_config_only(tmp_path):
     )
 
 
+def _ty_error_names(tmp_path, root_text, nested_text=None):
+    # The sorted rule names of the errors `ty check` reports on
+    # proj/scripts/a.py, under a proj/ty.toml [environment] of the
+    # interpreter, no first-party root and root_text, and nested_text as
+    # proj/scripts/ty.toml (none when None); {lib} in either is out/lib.
+    # a.py imports helper (only out/lib holds it), adds a str to helper.X
+    # (an int: an error only when the import resolved) and assigns a str to
+    # an int (an error unless a config read for a.py turns it off).
+    proj = tmp_path / "proj"
+    (proj / "scripts").mkdir(parents=True)
+    lib = tmp_path / "out" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "helper.py").write_text("X = 1\n")
+    (proj / "scripts" / "a.py").write_text(
+        'import helper\nhelper.X + ""\nY: int = ""\n'
+    )
+    (proj / "ty.toml").write_text(
+        f"[environment]\npython = {json.dumps(sys.executable)}\nroot = []\n"
+        + root_text.format(lib=json.dumps(str(lib)))
+    )
+    if nested_text is not None:
+        (proj / "scripts" / "ty.toml").write_text(
+            nested_text.format(lib=json.dumps(str(lib)))
+        )
+    found = subprocess.run(
+        [backend.backend_argv("ty")[0], "check", "--project", str(proj)]
+        + ["--output-format", "concise", "--color", "never"]
+        + [str(proj / "scripts" / "a.py")],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return sorted(re.findall(r"^\S+:\d+:\d+: error\[([\w-]+)\]", found.stdout, re.M))
+
+
+@pytest.mark.skipif(
+    backend.backend_argv("ty") is None, reason="ty is not installed (the lsp-ty extra)"
+)
+def test_ty_has_no_per_directory_search_path(tmp_path):
+    # Trip-wire for ty's documented limit (see write-ty-config): it reads no
+    # nested ty.toml (astral-sh/ty#2034, #819), and [[overrides]] takes no
+    # environment, so every module gets the view root's one search list and
+    # ShadowManifest.environments goes unused under ty.
+    # Control: with no search path the import is unresolved, which proves
+    # import-not-found is ty's name for it.
+    assert _ty_error_names(tmp_path / "none", "") == [
+        "import-not-found",
+        "invalid-assignment",
+    ]
+    # Control: the same search path in the root config resolves the import,
+    # so the str + int is the error it can now see.
+    assert _ty_error_names(tmp_path / "control", "extra-paths = [{lib}]\n") == [
+        "invalid-assignment",
+        "unsupported-operator",
+    ]
+    # A ty.toml in scripts/ beside a.py, with a search path and a rule off,
+    # is not read: the import stays unresolved, the assignment reported.
+    names = _ty_error_names(
+        tmp_path / "nested",
+        "",
+        "[environment]\nextra-paths = [{lib}]\n"
+        '[rules]\ninvalid-assignment = "ignore"\n',
+    )
+    assert names == ["import-not-found", "invalid-assignment"], (
+        "ty now reads a nested ty.toml: write each search environment's "
+        "search paths there in write-ty-config, narrow no test to the "
+        "backends with search environments for ty, and drop this test"
+    )
+
+
 @pytest.mark.parametrize(
     "name", [name for name in REAL_BACKENDS if name == "basedpyright"]
 )
@@ -3294,7 +3373,7 @@ def test_real_backend_resolves_an_import_of_a_root_script_linked_out(tmp_path, n
     assert not any("helper" in m and "nowhere" not in m for m in found), found
 
 
-@pytest.mark.parametrize("name", list(REAL_BACKENDS))
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
 def test_real_backend_resolves_an_lpy_sibling_of_a_script_linked_out(tmp_path, name):
     # Defect: /out, the real directory of proj/scripts/t.lpy -> /out/t.lpy,
     # is searched as itself, where sib.lpy has no .py, so the backend
@@ -3464,7 +3543,7 @@ def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):
     ]
 
 
-@pytest.mark.parametrize("name", list(REAL_BACKENDS))
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
 def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     project, tmp_path, name
 ):
