@@ -3283,7 +3283,9 @@ def _ty_error_names(tmp_path, root_text, nested_text=None):
         text=True,
         timeout=120,
     )
-    return sorted(re.findall(r"^\S+:\d+:\d+: error\[([\w-]+)\]", found.stdout, re.M))
+    # Each line is path:line:col: error[rule] message; the path may hold a
+    # space, so the rule is read from the suffix after it.
+    return sorted(re.findall(r":\d+:\d+: error\[([\w-]+)\]", found.stdout))
 
 
 @pytest.mark.skipif(
@@ -3294,22 +3296,23 @@ def test_ty_has_no_per_directory_search_path(tmp_path):
     # nested ty.toml (astral-sh/ty#2034, #819), and [[overrides]] takes no
     # environment, so every module gets the view root's one search list and
     # ShadowManifest.environments goes unused under ty.
+    # The directories hold a space, as a user's temporary directory may.
     # Control: with no search path the import is unresolved, which proves
     # import-not-found is ty's name for it.
-    assert _ty_error_names(tmp_path / "none", "") == [
+    assert _ty_error_names(tmp_path / "no search path", "") == [
         "import-not-found",
         "invalid-assignment",
     ]
     # Control: the same search path in the root config resolves the import,
     # so the str + int is the error it can now see.
-    assert _ty_error_names(tmp_path / "control", "extra-paths = [{lib}]\n") == [
+    assert _ty_error_names(tmp_path / "root paths", "extra-paths = [{lib}]\n") == [
         "invalid-assignment",
         "unsupported-operator",
     ]
     # A ty.toml in scripts/ beside a.py, with a search path and a rule off,
     # is not read: the import stays unresolved, the assignment reported.
     names = _ty_error_names(
-        tmp_path / "nested",
+        tmp_path / "nested config",
         "",
         "[environment]\nextra-paths = [{lib}]\n"
         '[rules]\ninvalid-assignment = "ignore"\n',
