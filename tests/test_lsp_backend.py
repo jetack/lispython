@@ -282,11 +282,26 @@ def test_backend_setting(monkeypatch):
     assert backend.resolve_backend({}) == "off"
 
 
-def test_the_real_backend_tests_cover_the_default_backends():
-    # Defect: a backend added to (or reordered in) DEFAULT_BACKENDS is never
-    # run by the real-backend tests, which list them without importing the
-    # LSP (lsp_backends.REAL_BACKENDS).
-    assert REAL_BACKENDS == backend.DEFAULT_BACKENDS
+def test_the_real_backend_tests_cover_every_backend():
+    # Defect: a backend added to BACKENDS (or reordered in DEFAULT_BACKENDS)
+    # is never run by the real-backend tests, which list them without
+    # importing the LSP (lsp_backends.REAL_BACKENDS).
+    defaults = backend.DEFAULT_BACKENDS
+    assert REAL_BACKENDS[: len(defaults)] == defaults
+    assert set(REAL_BACKENDS) == set(backend.BACKENDS)
+
+
+def test_ty_runs_only_when_named(monkeypatch):
+    # Defect: ty is picked with no backend setting, even as the only
+    # installed backend (its imports of a script's siblings resolve wrongly:
+    # it has no per-directory search path), or naming it does not run it.
+    monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: None)
+    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: ["ty", "server"])
+    assert backend.resolve_backend(None) == "off"
+    assert backend.resolve_backend({"backend": "ty"}) == "ty"
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
+    assert backend.resolve_backend({"backend": "ty"}) == "off"
 
 
 @pytest.mark.parametrize(
@@ -337,6 +352,7 @@ def test_a_document_belongs_to_its_innermost_folder(tmp_path):
     [
         ("pyrefly", "pyrefly.toml", "pyrightconfig.json"),
         ("basedpyright", "pyrightconfig.json", "pyrefly.toml"),
+        ("ty", "ty.toml", "pyrightconfig.json"),
     ],
 )
 def test_the_view_root_gets_the_chosen_backends_config(

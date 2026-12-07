@@ -1,12 +1,12 @@
-;; The Python backend client: one Python language server (pyrefly, or
-;; basedpyright) per project, run as a subprocess LSP over the project's
-;; view root (python_view.lpy), so lispython's LSP can ask it about the compiled
-;; buffer (design: the vault page "LSP Python Delegation").
+;; The Python backend client: one Python language server (basedpyright,
+;; pyrefly, or ty when named) per project, run as a subprocess LSP over the
+;; project's view root (python_view.lpy), so lispython's LSP can ask it about
+;; the compiled buffer (design: the vault page "LSP Python Delegation").
 ;;
 ;; Nothing here may raise into a feature handler: a backend that is off,
 ;; failed to start, died or timed out answers None, and the caller keeps its
-;; own answer.  A plain install (neither backend) resolves to "off" and
-;; never spawns anything.
+;; own answer.  A plain install (no backend) resolves to "off" and never
+;; spawns anything.
 
 (require lispy.macros *)
 
@@ -31,11 +31,12 @@
 (from pygls.uris [to-fs-path])
 
 (from lispy.lsp.macro-modules [epoch as macro-epoch])
-(from lispy.lsp.python-view [PYREFLY-CONFIG PYRIGHT-CONFIG ShadowManifest below-p
-                             config-files
+(from lispy.lsp.python-view [PYREFLY-CONFIG PYRIGHT-CONFIG TY-CONFIG ShadowManifest
+                             below-p config-files
                              new-environment-p outside-path read-quietly
                              shadow-module-names view-path view-root-for
-                             write-pyrefly-config write-pyright-config write-shadows])
+                             write-pyrefly-config write-pyright-config write-shadows
+                             write-ty-config])
 
 (= logger (logging.getLogger __name__))
 
@@ -109,6 +110,13 @@
       (return None))
   (return [binary "lsp"]))
 
+(def _ty-argv []
+  "The ty binary's language server, or None."
+  (= binary (_scripts-binary "ty"))
+  (if (is binary None)
+      (return None))
+  (return [binary "server"]))
+
 ;; Backend name -> a function giving its argv, or None when it is not
 ;; installed.  "off" is the name of no backend.  A test adds a fake backend
 ;; here (any LSP over stdio).  With no backend setting, the first installed
@@ -116,11 +124,16 @@
 ;; has no per-file search path (a file-link script's imports resolve wrongly
 ;; under it; pyright gives each script its own executionEnvironment) and
 ;; reports more false positives on unannotated code; pyrefly starts faster
-;; and takes about a third of the memory.
+;; and takes about a third of the memory.  ty runs only when the setting
+;; names it, never as a default even when it is the only one installed: it
+;; has no per-directory or per-file search path at all (every module gets
+;; the default list, so a script's sibling imports resolve wrongly), and
+;; its 1.x releases are young.
 (= OFF "off")
 (= DEFAULT-BACKENDS (, "basedpyright" "pyrefly"))
 (= BACKENDS {"basedpyright" _basedpyright-argv
-             "pyrefly" _pyrefly-argv})
+             "pyrefly" _pyrefly-argv
+             "ty" _ty-argv})
 
 ;; Seconds pyrefly dump-config gets to read a candidate pyrefly.toml (it
 ;; takes about 0.1 s, its interpreter query included).
@@ -172,10 +185,11 @@
   (return (write-pyrefly-config project-root view-root :check check **settings)))
 
 ;; Backend name -> the tool name its suppression comments carry, as the tool
-;; honours them (; pyright: ignore, ; pyrefly: ignore); any other name (a
-;; test's fake) takes pyright's.
+;; honours them (; pyright: ignore, ; pyrefly: ignore, ; ty: ignore); any
+;; other name (a test's fake) takes pyright's.
 (= SUPPRESSION-TOOLS {"basedpyright" "pyright"
-                      "pyrefly" "pyrefly"})
+                      "pyrefly" "pyrefly"
+                      "ty" "ty"})
 
 (def suppression-tool [name]
   "The tool name of backend name's suppression comments
@@ -185,7 +199,8 @@
 ;; Backend name -> the writer of its config file in the view root; any other
 ;; name (a test's fake) takes pyrightconfig.json.
 (= CONFIG-WRITERS {"basedpyright" write-pyright-config
-                   "pyrefly" _write-pyrefly-config})
+                   "pyrefly" _write-pyrefly-config
+                   "ty" write-ty-config})
 
 (def config-writer [name]
   "The function writing backend name's config file into a view root."
@@ -196,7 +211,8 @@
 ;; any other name (a test's fake) takes pyrightconfig.json, as in
 ;; CONFIG-WRITERS.
 (= CONFIG-FILES {"basedpyright" PYRIGHT-CONFIG
-                 "pyrefly" PYREFLY-CONFIG})
+                 "pyrefly" PYREFLY-CONFIG
+                 "ty" TY-CONFIG})
 
 (def config-file [name]
   "The name of backend name's config files in a view root."
@@ -284,16 +300,18 @@
 ;; off.  pyrefly reads python.analysis for that; basedpyright reads it
 ;; only when basedpyright.analysis is absent, and takes the whole analysis
 ;; object from the one it picks, so its own section stays, with
-;; autoSearchPaths kept at its default (true) explicitly.
+;; autoSearchPaths kept at its default (true) explicitly.  ty asks for its
+;; own section, ty.
 (def backend-settings [view-root]
+  ;; The view root holds a shadow of every .lpy of the project: only the
+  ;; open buffers are analysed, never them all (diagnosticMode).
   (return {"python" {"pythonPath" view-root.python
                      "analysis" {"autoImportCompletions" False}}
            "basedpyright" {"analysis" {"autoImportCompletions" False
                                        "autoSearchPaths" True
-                                       ;; The view root holds a shadow of every
-                                       ;; .lpy of the project: only the open
-                                       ;; buffers are analysed, never them all.
-                                       "diagnosticMode" "openFilesOnly"}}}))
+                                       "diagnosticMode" "openFilesOnly"}}
+           "ty" {"diagnosticMode" "openFilesOnly"
+                 "completions" {"autoImport" False}}}))
 
 (def settings-section [settings section]
   "The value at dotted section of settings, {} when there is none."

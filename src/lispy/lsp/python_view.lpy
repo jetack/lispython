@@ -1652,7 +1652,8 @@
 (= _LOCK-NAME ".lock")
 (= PYRIGHT-CONFIG "pyrightconfig.json")
 (= PYREFLY-CONFIG "pyrefly.toml")
-(= _ROOT-FILES (frozenset [_LOCK-NAME PYRIGHT-CONFIG PYREFLY-CONFIG]))
+(= TY-CONFIG "ty.toml")
+(= _ROOT-FILES (frozenset [_LOCK-NAME PYRIGHT-CONFIG PYREFLY-CONFIG TY-CONFIG]))
 
 (def _lock-fd [fd]
   "Take an exclusive lock on the open file fd, waiting for it."
@@ -3349,4 +3350,81 @@
     (_write-nested-configs root nested)
     (= (sub _PYREFLY-FALLBACKS root)
        (ife (and check-types (is-not reason None)) (PyreflyFallback reason source) None)))
+  (return path))
+
+;; The rule severities ty reads; any other value makes ty refuse the whole
+;; ty.toml, losing the search paths and the interpreter with it.
+(= _TY-SEVERITIES (frozenset ["ignore" "warn" "error"]))
+
+(def _project-ty-rules [project-root]
+  "The project's own ty rule severities, rule name -> severity in file
+   order: [rules] of its ty.toml, else [tool.ty.rules] of its
+   pyproject.toml (ty's own precedence: a ty.toml hides [tool.ty] whole).
+   Only str rule names with a severity of _TY-SEVERITIES are kept; never a
+   path or another table (environment, src, overrides): the view root owns
+   every path.  {} when it has none or the file that holds them is
+   malformed."
+  (= path (osp.join project-root TY-CONFIG))
+  (try
+    (if (osp.isfile path)
+        (with [(open path "rb") as f]
+          (= rules (.get (tomllib.load f) "rules")))
+        (do (= path (osp.join project-root "pyproject.toml"))
+            (if (not (osp.isfile path))
+                (return {}))
+            (with [(open path "rb") as f]
+              (= rules (.get (.get (.get (tomllib.load f) "tool" {}) "ty" {}) "rules")))))
+    (except [(, OSError ValueError AttributeError)]
+      (.debug logger "lispython view: no ty rules read from %s" path :exc-info True)
+      (return {})))
+  (if (not (isinstance rules dict))
+      (return {}))
+  (return {name severity for [name severity] in (.items rules)
+           if (and (isinstance name str) (isinstance severity str)
+                   (in severity _TY-SEVERITIES))}))
+
+(def _toml-table [name table]
+  "The lines of TOML table name (a bare key) holding table's entries in its
+   order, each key quoted: every entry whose key and value TOML can hold
+   (_toml-string, _toml-value); an entry of any other shape is left out."
+  (= lines [f"[{name}]"])
+  (for [key value] in (.items table)
+    (= key (ife (isinstance key str) (_toml-string key) None))
+    (= text (_toml-value value))
+    (if (and (is-not key None) (is-not text None))
+        (.append lines f"{key} = {text}")))
+  (return lines))
+
+(def write-ty-config [project-root view-root :environments None
+                      :file-environments None :check-types True]
+  "Write view-root's ty.toml when it changed: the environment of the view
+   root's interpreter (ViewRoot.python, else this process's) as python, no
+   first-party root (root = [], so the view root is not one and ty searches
+   exactly the search paths, then the interpreter's site-packages and the
+   stdlib), the default search paths (_search-paths, as extra-paths), and
+   the project's rule severities (_project-ty-rules); check-types false
+   writes only all = \"ignore\".  environments and file-environments are
+   unused: ty has no per-directory or per-file search environment
+   ([[overrides]] takes only rules, a nested ty.toml is not read), so every
+   module gets the default list and a script's sibling import or a search
+   dir such as src/pkg/my-res may be a false unresolved import under ty
+   (its documented limit; test_ty_has_no_per_directory_search_path fails
+   once a release supports one).  A view root that overlaps the project is
+   a ValueError; the write holds the view root's lock.  Returns the path."
+  (_refuse-overlap project-root view-root)
+  (= project-root (osp.abspath project-root))
+  (= root (osp.abspath (os.fspath view-root)))
+  (= environment {"python" (getattr view-root "python" sys.executable)
+                  "root" []
+                  "extra-paths" (_search-paths project-root root
+                                               (default-search-dirs project-root))})
+  ;; Every server of the project shares the view root: two run with
+  ;; different pythonDiagnostics, the last to write decides its checking.
+  (= rules (ife check-types (_project-ty-rules project-root) {"all" "ignore"}))
+  (= text (+ (.join "\n" (+ (_toml-table "environment" environment)
+                            (_toml-table "rules" rules)))
+             "\n"))
+  (= path (osp.join root TY-CONFIG))
+  (with [(_view-root-lock root)]
+    (_write-if-changed root path text))
   (return path))
