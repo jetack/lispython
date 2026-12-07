@@ -56,8 +56,8 @@
                              source-prefix
                              spelled-in suppression-comments view-at-cursor
                              wrapper-forms])
-(from lispy.lsp.backend [Backends REQUEST-TIMEOUT document-path own-place
-                         project-place project-root-of suppression-tool])
+(from lispy.lsp.backend [Backends REQUEST-TIMEOUT completion-cap document-path
+                         own-place project-place project-root-of suppression-tool])
 ;; Read through the module, so WAIT-LIMIT and epoch are looked up at each use.
 (import lispy.lsp.macro-modules as macro-modules)
 
@@ -2991,9 +2991,10 @@
    analyses), under one macro environment from before the request to after
    it (so the view was compiled under it), and no invalidate dropped the
    document's entry while it was asked (CompletionCache.generation).  A list marked
-   incomplete is kept too: pyrefly and basedpyright mark every answer
-   incomplete, so refusing it would ask the backend on every keystroke;
-   that a kept answer offers what a fresh request would is pinned per real
+   incomplete is kept too: every backend marks every answer incomplete, so
+   refusing it would ask the backend on every keystroke; but never a list
+   as long as the backend's completion-cap, which may have been cut.  That
+   a kept answer offers what a fresh request would is pinned per real
    backend (test_a_kept_answer_offers_what_a_fresh_request_does)."
   (= [key typed] (completion-context doc line col attribute))
   ;; epoch stats the tracked files, so it is read off the loop.
@@ -3004,7 +3005,9 @@
   (= generation (.generation completion-cache doc.uri))
   (= [view items listed] (await (backend-answer client doc line col timeout)))
   (= answer (, view items))
+  (= cap (completion-cap client.name))
   (if (and listed items (is-not view None) (is-not epoch None)
+           (or (is cap None) (< (len items) cap))
            (== epoch (await (asyncio.to-thread macro-modules.epoch))))
       (.put completion-cache doc.uri (CachedCompletion client key typed epoch answer)
             generation))

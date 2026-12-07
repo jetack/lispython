@@ -225,6 +225,18 @@
 ;; checks such an answer (BackendClient.definition-walks-up).
 (= DEFINITION-WALKS-UP (frozenset ["basedpyright"]))
 
+;; Backend name -> the most items its completion answer holds: a list that
+;; long may have been cut, so the server never keeps it for the next
+;; keystrokes of a word (server.lpy, cached-backend-answer), since a cut
+;; list at i may lack the item-1... names item-1 matches.  ty 1.2 cuts
+;; every list at 1000 items, in no prefix order; any other backend cuts
+;; none (test_a_kept_answer_offers_what_a_fresh_request_does).
+(= COMPLETION-CAPS {"ty" 1000})
+
+(def completion-cap [name]
+  "The most completion items backend name answers with, or None (no cap)."
+  (return (.get COMPLETION-CAPS name)))
+
 (def backend-argv [name]
   "The argv that starts backend name, or None for off, an unknown name or a
    backend that is not installed."

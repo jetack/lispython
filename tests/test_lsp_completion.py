@@ -1583,18 +1583,22 @@ MANY_NAMES = "".join(f"(= item-{i:04} {i})\n" for i in range(1500)) + (
     ids=["shared prefix", "many names"],
 )
 def test_a_kept_answer_offers_what_a_fresh_request_does(
-    merged, backend_requests, answer_at, defs, first, then, expected
+    merged, real_backends, backend_requests, answer_at, defs, first, then, expected
 ):
     # Defect: the backend's answer at a shorter word is not a superset of
     # its answer at the longer one (a capped list, or a filter that is not
-    # by prefix), so reusing it offers other names than asking again.
+    # by prefix), so reusing it offers other names than asking again.  ty
+    # cuts its list at backend.COMPLETION_CAPS, which the many names reach
+    # at i: that answer is never kept, so the second word asks again.
+    cut = defs is MANY_NAMES and backend.completion_cap(real_backends.name)
     source = defs + "(print {}|)"
     backend_requests.sent.clear()
     answer_at(source.format(first))
     reused = set(by_label(answer_at(source.format(then)).items))
-    assert len(backend_requests.sent) == 1  # the second one was reused
+    asked = 2 if cut else 1
+    assert len(backend_requests.sent) == asked
     server.completion_cache.invalidate()
     fresh = set(by_label(answer_at(source.format(then)).items))
-    assert len(backend_requests.sent) == 2
+    assert len(backend_requests.sent) == asked + 1
     assert expected <= fresh
     assert reused == fresh
