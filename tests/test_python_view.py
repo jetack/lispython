@@ -3236,6 +3236,53 @@ class TestShadows:
         assert config["rules"] == {"all": "ignore"}
         assert config["environment"]["root"] == [str(root), str(project)]
 
+    def test_an_open_script_dir_in_a_linked_package_is_reached_through_the_link(
+        self, tmp_path, caplog
+    ):
+        # Defect: the open, unsaved src/pkg/my-res/x.lpy has its directory
+        # mirrored after src/pkg was linked whole into the view, so the
+        # write through that link is refused and logged on every sweep.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "src" / "other.lpy", "(= o 1)")
+        self.write(project / "src" / "pkg" / "__init__.py", "")
+        self.write(project / "src" / "pkg" / "my-res" / "helper.py", "h = 1")
+        script = project / "src" / "pkg" / "my-res" / "x.lpy"
+        with caplog.at_level("WARNING", logger="lispy"):
+            pv.write_shadows(
+                str(project),
+                str(root),
+                manifest=pv.ShadowManifest(),
+                open_paths=[str(script)],
+            )
+        assert [r.getMessage() for r in caplog.records] == []
+        assert (root / "src" / "pkg").is_symlink()
+        assert (root / "src" / "pkg" / "my-res" / "helper.py").is_file()
+
+    def test_a_view_directory_a_link_replaces_reports_its_files(self, tmp_path):
+        # Defect: once pkg/ holds no .lpy, its real view directory (the
+        # overlay around m.lpy's shadow) is replaced by one link, and the
+        # links and shadow that were in it go with no event, so a backend
+        # keeps the gone pkg/m.py and the old pkg/a.py link.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= y 1)")
+        self.write(project / "pkg" / "__init__.py", "")
+        self.write(project / "pkg" / "a.py", "a = 1")
+        self.write(project / "pkg" / "m.lpy", "(= m 1)")
+        manifest = pv.ShadowManifest()
+        pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert (root / "pkg" / "m.py").is_file()
+        assert not (root / "pkg").is_symlink()
+        (project / "pkg" / "m.lpy").unlink()
+        sweep = pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert (root / "pkg").is_symlink()
+        view_pkg = str(root / "pkg")
+        assert sweep.removed == [os.path.join(view_pkg, "m.py")]
+        assert sweep.made == [
+            view_pkg,
+            os.path.join(view_pkg, "__init__.py"),
+            os.path.join(view_pkg, "a.py"),
+        ]
+
     def test_ty_searches_every_path_as_a_root_site_packages_last(self, tmp_path):
         # Defects: the view root is no ty root (root = []), so ty's own
         # lookup in a script's directory, which applies only to a file under

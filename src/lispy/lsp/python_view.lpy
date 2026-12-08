@@ -2185,19 +2185,29 @@
       (raise)))
   (return True))
 
-(def _link-if-changed [root path target]
+(def _link-if-changed [root path target made dropped]
   "Make path, in view root root, a symlink to target unless it already is
-   one; True when made.  Created under a unique temporary name and moved
-   over path with os.replace, as _write-if-changed writes, and refused
-   (OSError) when path's directory leaves root.  A view directory at path
-   (one that held .lpy shadows and no longer does) is removed first; rmtree
-   unlinks the links in it, never what they name."
+   one, appending it to made when made or retargeted.  Created under a
+   unique temporary name and moved over path with os.replace, as
+   _write-if-changed writes, and refused (OSError) when path's directory
+   leaves root.  A view directory at path (one that held .lpy shadows and
+   no longer does) is removed first; rmtree unlinks the links in it, never
+   what they name.  Its links and .py files, which _sweep-orphans then never
+   sees, go to dropped when the new link leaves no file there, else to
+   made, since the file there is now another (the real module, not its old
+   shadow or link), so a backend can be told of each."
   (if (and (osp.islink path) (== (os.readlink path) target))
-      (return False))
+      (return))
   (= directory (osp.dirname path))
   (_check-in-root root directory)
+  (= gone [])
   (if (and (osp.isdir path) (not (osp.islink path)))
-      (shutil.rmtree path))
+      (do (for [dirpath dirnames filenames] in (os.walk path :followlinks False)
+            (for name in (+ dirnames filenames)
+              (= inner (osp.join dirpath name))
+              (if (or (osp.islink inner) (and (.endswith name ".py") (osp.isfile inner)))
+                  (.append gone inner))))
+          (shutil.rmtree path)))
   (os.makedirs directory :exist-ok True)
   (= tmp (osp.join directory
                    f".{(osp.basename path)}.{(.hex (os.urandom 8))}{_TEMP-SUFFIX}"))
@@ -2209,7 +2219,9 @@
     (except [BaseException]
       (_remove-quietly tmp)
       (raise)))
-  (return True))
+  (.append made path)
+  (for inner in gone
+    (.append (ife (osp.lexists inner) made dropped) inner)))
 
 (def _remove-quietly [path]
   (try
@@ -2757,9 +2769,11 @@
                 for name in (, "__init__.py" "__init__.pyi")))))
 
 (def _mirror-py-files [project-root root view-base directory shadows links reserved
-                       made]
-  "Link the modules of directory, an import root with a shadow, into the
-   view beside its shadows (view-base, the view directory project-root
+                       made dropped]
+  "Link the modules of directory, an import root with a shadow or an open
+   document's first search dir (a new script directory's first buffer, not
+   yet saved, has no shadow), into the view beside its shadows, so a
+   backend's lookup beside the view file finds them (view-base, the view directory project-root
    maps to: the view root for the project, an outside-view-dir for an
    outside dir; every write is checked against root, the view root itself,
    so a link swapped in anywhere below it stops it): each real .py and .pyi file as a file link, each
@@ -2774,12 +2788,20 @@
    extension module is not linked, nor is a regular package holding a
    nested import root's shadow (pkg/sub/x.lpy with no pkg/sub/__init__),
    whose view directory is real but holds no __init__: the import root is
-   no package, so each still resolves on the real path.  Each link made or
-   kept is added to links, each made or retargeted appended to made; a
-   failure is logged and skipped."
+   no package, so each still resolves on the real path.  A directory whose
+   view directory is or lies below a directory link of this sweep (a script
+   directory inside a linked package) is reached through that link and
+   left alone.  Each link made or kept is added to links, and made and
+   dropped collect what _link-if-changed reports; a failure is logged and
+   skipped."
   (= view-dir (_view-dir project-root view-base directory))
   (if (is view-dir None)
       (return))
+  (= above view-dir)
+  (while (and (!= above root) (below-p above root))
+    (if (in above links)
+        (return))
+    (= above (osp.dirname above)))
   ;; The entries of view-dir that hold a shadow or link of this sweep.
   (= needed (set))
   (for kept in (+ (list shadows) (list links))
@@ -2801,8 +2823,7 @@
         (if (not (and (.endswith name (, ".py" ".pyi")) (osp.isfile target)))
             (continue)))
     (try
-      (if (_link-if-changed root path target)
-          (.append made path))
+      (_link-if-changed root path target made dropped)
       (.add links path)
       (except [OSError as e]
         (.warning logger "lispython view: cannot link %s: %s" path e)))))
@@ -2828,7 +2849,7 @@
   (return top))
 
 (def _overlay-package [project-root root view-base package source-dirs shadows links
-                       reserved made]
+                       reserved made dropped]
   "Mirror the package directory package into the view whole, at its place
    below view-base, the view directory project-root maps to, every write
    checked against root, the view root itself (_mirror-py-files).  Its view
@@ -2841,8 +2862,8 @@
    link, never walked.  Left out: .lpy files, a .py that a shadow replaces
    (its .lpy wins on import), _pruned-p directories, and the view's own
    files (reserved, _view-own-files).  Each link made or kept is added to
-   links, each made or retargeted appended to made; a failure is logged
-   and skipped."
+   links, and made and dropped collect what _link-if-changed reports; a
+   failure is logged and skipped."
   (= stack [package])
   (while stack
     (= directory (.pop stack))
@@ -2869,8 +2890,7 @@
 
         True
         (try
-          (if (_link-if-changed root path target)
-              (.append made path))
+          (_link-if-changed root path target made dropped)
           (.add links path)
           (except [OSError as e]
             (.warning logger "lispython view: cannot link %s: %s" path e)))))))
@@ -3062,9 +3082,11 @@
 (class ShadowSweep []
   "What one write-shadows sweep did: shadows, the sorted shadow paths;
    written, the sorted shadows whose text it wrote; removed, the sorted
-   links and .py files it removed (_sweep-orphans); made, the sorted links
-   it made or retargeted (_mirror-py-files, _overlay-package), so a backend
-   can be told of every file that changed."
+   links and .py files it removed (_sweep-orphans, and those of a view
+   directory a link replaced, _link-if-changed); made, the sorted links it
+   made or retargeted and the files a replacing link put back in place of
+   that directory's (_mirror-py-files, _overlay-package), so a backend can
+   be told of every file that changed."
   (def __init__ [self shadows written removed made]
     (= self.shadows shadows)
     (= self.written written)
@@ -3222,6 +3244,7 @@
   (= reserved (_view-own-files project-root root manifest.environments))
   (= links (set))
   (= made [])
+  (= dropped [])
   ;; Each base (the project, then each outside dir) overlays its packages
   ;; and mirrors its import roots into its own view directory, every write
   ;; checked against the view root itself: checked against the outside
@@ -3259,11 +3282,11 @@
     (= source-dirs (_source-dirs base-root found))
     (for package in (sorted packages)
       (_overlay-package base-root root base-view package source-dirs shadows links
-                        reserved made))
+                        reserved made dropped))
     (for directory in (sorted module-dirs)
       (_mirror-py-files base-root root base-view directory shadows links reserved
-                        made)))
-  (= removed (_sweep-orphans root shadows links))
+                        made dropped)))
+  (= removed (+ dropped (_sweep-orphans root shadows links)))
   (return (ShadowSweep (sorted shadows) (sorted written) (sorted removed)
                        (sorted made))))
 
