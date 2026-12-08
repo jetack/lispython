@@ -406,6 +406,21 @@ class TestFailures:
         assert any(isinstance(n, pv.ast.Yield) for n in pv.ast.walk(g))
         assert [f.lineno for f, _ in compiled.failures] == [2]
 
+    def test_a_declined_value_deep_in_calls_compiles_in_linear_time(self, time_bound):
+        # Defect: every value around a refused one holding a yield was handed
+        # the same error and walked its whole subtree to decline again, so
+        # compile time grew with the square of the depth (about 18 s here).
+        depth = 8000
+        src = (
+            "(def g []\n  (= v "
+            + "(f " * depth
+            + "(f (yield 1) :k)"
+            + ")" * depth
+            + "))\n"
+        )
+        compiled = pv.compile_buffer(src)
+        assert [f.lineno for f, _ in compiled.failures] == [2]
+
     def test_a_refused_value_holding_a_walrus_keeps_its_name(self):
         # Defect: the refused value stood as the Any value, dropping the
         # walrus in it, so the user's later w was "not defined".  The
@@ -680,6 +695,29 @@ class TestCursor:
         view = pv.view_at_cursor(*at_bar(src))
         assert view.fallback is True
         assert (view.partial, view.text) == ("fo", "my_x = 1\n\ndef f():\n    my_x.fo")
+
+    @pytest.mark.parametrize(
+        ["expansion", "fallback"],
+        [
+            # The refused (.foo) is the macro's; the user's (len grid) stays.
+            ("`(+ (.foo) ~x)", False),
+            # The refused (sub ...) holds the user's (len grid): it is gone.
+            ("`(sub ~x)", True),
+        ],
+    )
+    def test_a_failure_at_a_macro_calls_span_falls_back_only_for_its_own_operand(
+        self, expansion, fallback
+    ):
+        # Defect: a failure recorded at a macro call's lent span held every
+        # cursor inside the call, so a cursor on an operand still in the view
+        # fell back to the prefix, which never shows the rest of the buffer.
+        src = (
+            f"(defmacro bad [x] (return {expansion}))\n"
+            "(def k [grid] (= z (bad (len gri|d))))\n(= after 1)"
+        )
+        view = pv.view_at_cursor(*at_bar(src))
+        assert view.fallback is fallback
+        assert ("after = 1" in view.text) is not fallback
 
     def test_unbalanced_buffer_falls_back_to_the_prefix(self):
         src = "(= my-x 1)\n(print my-x.fo\n(def g [] 1)"

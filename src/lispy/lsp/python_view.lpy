@@ -1169,6 +1169,9 @@
   (= placeheld False)
   ;; id -> each `...` filler recover made, held so no id is reused.
   (= fillers {})
+  ;; id -> each error a value declined for holding a yield or walrus, held
+  ;; so no id is reused.
+  (= declined {})
   (def recover [sexp error kind]
     (nonlocal placeheld)
     ;; A node with no position (data a macro returned that became a node
@@ -1176,12 +1179,18 @@
     ;; around it, and at the top to compile-unit-forms, which reports the
     ;; form as written.  One a macro made with its call's position lent is
     ;; recorded there, at the call.
-    ;; A refused value holding a yield or walrus declines too, since the Any
-    ;; value would drop it: its statement keeps it (_value-fillers).
-    (if (or (not (getattr sexp "lineno" None))
-            (and (== kind RECOVER-EXPRESSION)
-                 (& (sub (_scope-effects sexp) 0) _SCOPE-EFFECT-HEADS)))
+    (if (not (getattr sexp "lineno" None))
         (raise error))
+    ;; A refused value holding a yield or walrus declines too, since the Any
+    ;; value would drop it: its statement keeps it (_value-fillers).  Every
+    ;; value around it then holds that yield or walrus and is handed the
+    ;; same error, so it declines unwalked: a walk per level would make
+    ;; nesting quadratic.
+    (when (== kind RECOVER-EXPRESSION)
+      (if (or (in (id error) declined)
+              (& (sub (_scope-effects sexp) 0) _SCOPE-EFFECT-HEADS))
+          (do (= (sub declined (id error)) error)
+              (raise error))))
     (_record-failure failures sexp error)
     ;; A refused value stands as the Any value, so the statement around it
     ;; keeps its body, returns, yields and bindings.
@@ -1372,18 +1381,44 @@
             (return False)))))
   (return pure-seen))
 
+(def _span-holds-p [node position]
+  "Whether node's own span holds position, a 1-based (line, col)."
+  (return (and (getattr node "lineno" None)
+               (<= (, node.lineno node.col-offset) position)
+               (< position (, node.end-lineno node.end-col-offset)))))
+
+(def _holds-own-node-p [form position]
+  "Whether form, or a form in it, is a node at its own span (never a lent
+   one, Node.lent_position) holding position.  One iterative walk (a macro may
+   share a node, so each is walked once)."
+  (= seen (set))
+  (= pending [form])
+  (while pending
+    (= node (.pop pending))
+    (if (in (id node) seen)
+        (continue))
+    (.add seen (id node))
+    (if (and (not (getattr node "lent_position" False)) (_span-holds-p node position))
+        (return True))
+    (cond (isinstance node Expression) (.extend pending node.list)
+          (isinstance node Wrapper) (.extend pending (wrapper-forms node))))
+  (return False))
+
 (def _cursor-failure [compiled line col]
   "The exception of compiled's failed expression, statement or form
-   (CompiledBuffer failures) holding the 1-based line, code-point col, or
-   None when none did: the cursor's word then left the view with it, while
-   a failure elsewhere costs the cursor nothing, its node being left out of
-   the view.  Failures never nest (_record-failure), so the one holding the
-   cursor is the innermost."
+   (CompiledBuffer failures) whose node left the view with the cursor's
+   word, at the 1-based line, code-point col, or None when none did: a
+   failure elsewhere costs the cursor nothing, its node being left out of
+   the view.  A failure at its own span holds the cursor when that span
+   does, since the outer of nested failures is the one kept
+   (_record-failure).  One recorded at a macro call's span lent to a node
+   the macro made holds it only when that node holds a node of the user's
+   at the cursor: the call's other operands stay in the view."
   (= position (, line col))
   (for [form error] in compiled.failures
-    (if (and form.lineno
-             (<= (, form.lineno form.col-offset) position)
-             (< position (, form.end-lineno form.end-col-offset)))
+    (if (and (_span-holds-p form position)
+             (or (not (getattr form "lent_position" False))
+                 (_holds-own-node-p form position)))
         (return error)))
   (return None))
 
