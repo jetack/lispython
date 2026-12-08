@@ -111,6 +111,15 @@ follows [Semantic Versioning](https://semver.org/).
 - `(sub x)` with no index is refused ("(sub ...) is missing its index"),
   as `(. x)` is. It compiled to `x` itself, so `(= (sub a) 1)` rebound `a`
   and `(del (sub a))` deleted it.
+- LSP: the default Python backend is ty, and `lispython[lsp]` installs ty
+  (`lispython[lsp-ty]` is the same extra); basedpyright moves to the new
+  `lispython[lsp-basedpyright]` extra. With no `backend` setting the LSP
+  runs ty when installed, else basedpyright, else pyrefly. An existing
+  install that upgrades `lispython[lsp]` gets ty beside the basedpyright it
+  already has and switches to ty: to keep basedpyright, set the `backend`
+  initialization option to `"basedpyright"` (and install
+  `lispython[lsp-basedpyright]`). Under ty, `; pyright: ignore` comments
+  suppress nothing; ty reads `; ty: ignore`.
 - nREPL: the server no longer waits for a plain eval before reading the next
   request, so an endless eval can be interrupted, and closing the client
   stops it, where before only killing the server did. A later non-eval
@@ -358,6 +367,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- LSP: under ty, a script's import of a module beside it (`scripts/x.lpy`
+  importing `scripts/helper.py`, as `lpy scripts/x.lpy` does) resolves: each
+  script directory gets its own search paths, as under basedpyright and
+  pyrefly. A script linked into the project from elsewhere (a file link)
+  still takes its directory's search paths under ty and pyrefly.
 - Completion in an f-string field after text or in a format spec
   (`f"ab{wi`, `f"{x:>{wi`, `f"{a}b{c`) completes the field's name: the word
   no longer runs back through the field's `{` into the text or spec before
