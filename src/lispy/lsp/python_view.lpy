@@ -776,7 +776,8 @@
    seeding) or the module tracking around the forms, never one form's
    compile; VIEW-STAGE is the unparse or the re-parse of the generated
    module, which no diagnostic names.  failures, in source order and each
-   once (_reported-failures), never nested (_record-failure), are the
+   once (_reported-failures), nested only inside one at a macro call's lent
+   span (_record-failure), are the
    (form, exception) of each value or statement that failed to compile, at
    any depth, and of each top-level form that failed as a whole: the view
    holds everything else (compile-buffer), and diagnostics report each.
@@ -1049,6 +1050,13 @@
           (.extend pending (wrapper-forms node))))
   (return (, heads walruses)))
 
+(def _scope-form-p [node]
+  "Whether node is a def, class or lambda form (_SCOPE-HEADS, read as
+   _scope-effects reads a head), whose returns, yields and walruses are its
+   own scope's."
+  (return (and (isinstance node Paren) (> (len node) 0)
+               (in (atom-text (sub node 0)) _SCOPE-HEADS))))
+
 (def _value-fillers [form table]
   "The statements keeping what form, a failed statement compiled under the
    macro table table, tells of its function (see above): a declaration of
@@ -1080,23 +1088,30 @@
   (return (_positionless (ast.Name :id ANY-VALUE :ctx (ast.Load)))))
 
 (def _record-failure [failures form error]
-  "Append (form, error) to failures, first dropping each failure whose
-   form's span lies strictly inside form's; or, when form's span lies
-   strictly inside a recorded failure's, record nothing.  A statement or
-   expression is handed to recovery only once its compile failed past every
-   failure recovered inside it, whose stand-ins then leave the view with it,
-   so failures never nest and the outer one is kept (_cursor-failure).  A
-   macro call's span (lent to a node it made) may also hold a failure of
-   another node it made or of an operand the user wrote inside the call, met
-   before or after it: the call's then stands for both.  An equal span is no
-   nesting: _reported-failures keeps it once per message."
+  "Append (form, error) to failures.  When form is at its own span, first
+   drop each failure whose span lies strictly inside form's, or record
+   nothing when form's span lies strictly inside that of a recorded failure
+   at its own span.  A statement or expression is handed to recovery only
+   once its compile failed past every failure recovered inside it, whose
+   stand-ins then leave the view with it, so the outer one is kept
+   (_cursor-failure).  A failure at a macro call's span (lent to a node the
+   macro made) never drops or hides one inside it: that span also holds the
+   operands the user wrote in the call, which stay in the view
+   (_cursor-failure), so an operand's own failure, met before or after the
+   call's, is kept and reported beside it.  So failures nest only inside
+   one at a lent span.  An equal span is no nesting:
+   _reported-failures keeps it once per message."
   (= span (_form-span form))
-  (if (any [(_span-inside-p span (_form-span (sub failure 0)))
-            for failure in failures])
+  (= lent (getattr form "lent_position" False))
+  (if (and (not lent)
+           (any [(_span-inside-p span (_form-span (sub failure 0)))
+                 for failure in failures
+                 if (not (getattr (sub failure 0) "lent_position" False))]))
       (return))
-  (= (sub failures [: None None])
-     [failure for failure in failures
-      if (not (_span-inside-p (_form-span (sub failure 0)) span))])
+  (if (not lent)
+      (= (sub failures [: None None])
+         [failure for failure in failures
+          if (not (_span-inside-p (_form-span (sub failure 0)) span))]))
   (.append failures (, form error)))
 
 (def _span-inside-p [inner outer]
@@ -1185,8 +1200,11 @@
     ;; value would drop it: its statement keeps it (_value-fillers).  Every
     ;; value around it then holds that yield or walrus and is handed the
     ;; same error, so it declines unwalked: a walk per level would make
-    ;; nesting quadratic.
-    (when (== kind RECOVER-EXPRESSION)
+    ;; nesting quadratic.  A def, class or lambda never declines: a yield or
+    ;; walrus in it is its own scope's (_scope-effects walks none of it), so
+    ;; it stands as the Any value and the values around it never see the
+    ;; error.
+    (when (and (== kind RECOVER-EXPRESSION) (not (_scope-form-p sexp)))
       (if (or (in (id error) declined)
               (& (sub (_scope-effects sexp) 0) _SCOPE-EFFECT-HEADS))
           (do (= (sub declined (id error)) error)
@@ -1225,8 +1243,8 @@
             (.extend body [statement for statement in statements
                            if (not-in (id statement) fillers)])
             ;; A form failing as a whole leaves the view with every stand-in
-            ;; recover made in it, so it is reported alone, and failures
-            ;; never nest (_record-failure, _cursor-failure).
+            ;; recover made in it, so it is reported alone (_record-failure,
+            ;; _cursor-failure).
             (do (del (sub failures [: recorded None]))
                 (.append failures (, form error))
                 ;; The table as it stands after the form, before the next.
@@ -1410,10 +1428,11 @@
    word, at the 1-based line, code-point col, or None when none did: a
    failure elsewhere costs the cursor nothing, its node being left out of
    the view.  A failure at its own span holds the cursor when that span
-   does, since the outer of nested failures is the one kept
+   does, since of two failures at their own spans the outer one is kept
    (_record-failure).  One recorded at a macro call's span lent to a node
    the macro made holds it only when that node holds a node of the user's
-   at the cursor: the call's other operands stay in the view."
+   at the cursor: the call's other operands stay in the view, and a failure
+   of one of them is recorded beside it."
   (= position (, line col))
   (for [form error] in compiled.failures
     (if (and (_span-holds-p form position)

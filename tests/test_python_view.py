@@ -293,14 +293,14 @@ class TestFailures:
         assert assigned.targets[0].id == "x"
         assert isinstance(g.body[-1], pv.ast.Return)
 
-    def test_a_form_failing_as_a_whole_is_reported_alone(self):
-        # Defect: a () recovered inside a macro call's operand stays a
-        # failure once the call's own expansion fails as a whole, nested in
-        # it, so the cursor's failure there is the outer one and the () is
-        # reported for code that left the view with the form.
+    def test_an_operands_failure_beside_a_macro_made_statements_is_kept(self):
+        # Defect: the macro's failed (while) statement, recorded at the
+        # call's lent span, swallowed the failure of the () in the user's
+        # (def f ...), which stays in the view, so that () went unreported.
         src = "(defmacro bad [x] (return `(do ~x (while))))\n(bad (def f []\n  ()))"
         compiled = pv.compile_buffer(src)
-        assert [form.lineno for form, _ in compiled.failures] == [2]
+        assert [form.lineno for form, _ in compiled.failures] == [2, 3]
+        assert "def f():" in compiled.view.text
 
     @pytest.mark.parametrize(
         ("src", "kept"),
@@ -386,15 +386,45 @@ class TestFailures:
         ]
         assert nested == []
 
-    def test_a_failure_inside_a_macro_calls_failure_is_not_recorded(self):
-        # Defect: a failure of a node a macro made is recorded at the call's
-        # lent span, and a later failure of the user's operand inside the
-        # call nested in it, so the cursor's failure there was the outer one.
-        src = "(defmacro bad2 [x] (return `(+ (.foo) ~x)))\n(= z (bad2 ()))"
-        failures = pv.compile_buffer(src).failures
+    @pytest.mark.parametrize("expansion", ["`(+ (.foo) ~x)", "`(+ ~x (.foo))"])
+    def test_an_operands_failure_inside_a_macro_calls_failure_is_kept(self, expansion):
+        # Defect: the macro's (.foo) failure, recorded at the call's lent
+        # span, swallowed the failure of the user's own (f grid :k) inside
+        # the call (met before or after it), so that diagnostic was lost and
+        # a cursor on grid, its sentinel gone from the view with the operand,
+        # got no view at all.
+        src = (
+            f"(defmacro bad [x] (return {expansion}))\n"
+            "(def k [grid] (= z (bad (f gri|d :k))))\n(= after 1)"
+        )
+        text, line, col = at_bar(src)
+        failures = pv.compile_buffer(text).failures
         assert [(f.lineno, f.col_offset, f.end_col_offset) for f, _ in failures] == [
-            (2, 5, 14)
+            (2, 19, 36),
+            (2, 24, 35),
         ]
+        messages = [
+            d.message for d in server.compute_diagnostics(text, "file:///b.lpy")
+        ]
+        assert len(messages) == 2
+        assert any("missing its instance" in m for m in messages)
+        assert any(":k has no value" in m for m in messages)
+        view = pv.view_at_cursor(text, line, col)
+        assert view is not None and view.fallback is True
+
+    def test_a_lambda_holding_a_declined_yield_stands_as_the_any_value(self):
+        # Defect: the refused (f (yield 1) :k) declined for its yield, and
+        # every value around it declined the same error unwalked, past the
+        # fn whose scope that yield is, so the whole statement failed and
+        # the diagnostic at undefined-x was lost.
+        src = (
+            "(def k [grid]\n"
+            "  (print (g (fn [] (f (yield 1) :k))) undefined-x)\n"
+            "  (return 1))"
+        )
+        compiled = pv.compile_buffer(src)
+        assert f"print(g({pv.ANY_VALUE}), undefined_x)" in compiled.view.text
+        assert [(f.lineno, f.col_offset) for f, _ in compiled.failures] == [(2, 12)]
 
     def test_a_refused_value_holding_a_yield_keeps_its_function_a_generator(self):
         # Defect: the refused value stood as the Any value, dropping the
