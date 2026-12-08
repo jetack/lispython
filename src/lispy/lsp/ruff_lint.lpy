@@ -231,7 +231,8 @@
    file's ; ruff: noqa names.  A finding that maps nowhere is dropped.
    failed-names: the names the nodes the view lacks may use (failed-names
    of the buffer's failures); a USE-RULES finding is dropped when its name
-   is one of them, or it holds no name while some node failed."
+   is one of them, or when its span holds no name and failed-names is not
+   empty (a failure whose nodes spell no name keeps it)."
   (= found (ruff-findings view.text path))
   (if (not found)
       (return (list)))

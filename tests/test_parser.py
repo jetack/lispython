@@ -1514,6 +1514,13 @@ class TestNumberLexingCost:
         assert (token_kind, text) == (kind, src)
 
 
+def blank_at_parse_error(src):
+    """blank_top_level_form for src's own first parse error."""
+    with pytest.raises(LispyCompileError) as caught:
+        parse(src)
+    return blank_top_level_form(src, caught.value)
+
+
 class TestBlankTopLevelForm:
     @pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"])
     def test_the_form_holding_the_line_is_blanked_in_place(self, sep):
@@ -1523,14 +1530,68 @@ class TestBlankTopLevelForm:
         # own indented line, or stops at an indented line or a comment.
         lines = ["(a)", "(def f []", "\t(print (", "; note", "  )", "(b)", ""]
         src = sep.join(lines)
-        [text, first, last] = blank_top_level_form(src, 3)
+        [text, first, last, _, _] = blank_at_parse_error(src)
         assert (first, last) == (2, 5)
         assert len(text) == len(src)
         assert text.split(sep) == ["(a)", " " * 9, " " * 9, " " * 6, " " * 3, "(b)", ""]
 
     def test_a_broken_last_form_runs_to_the_end(self):
-        assert blank_top_level_form("(a)\n(b\n  c", 3) == ("(a)\n  \n   ", 2, 3)
+        [text, first, last, _, _] = blank_at_parse_error("(a)\n(b\n  c")
+        assert (text, first, last) == ("(a)\n  \n   ", 2, 3)
 
     def test_blank_text_is_never_blanked_again(self):
         # Defect: a round that blanks nothing new is taken for progress.
-        assert blank_top_level_form("   \n(b)", 1) is None
+        error = SyntaxError("e", ("f", 1, 1, ""))
+        assert blank_top_level_form("   \n(b)", error) is None
+
+    @pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"])
+    def test_a_column_0_line_inside_a_string_starts_no_region(self, sep):
+        # Defect: the start is read off each line's first character, so a
+        # column-0 line inside a docstring starts the region there, cuts
+        # the string in two (a false "unterminated string" at each half)
+        # and never reports the real unclosed bracket.
+        lines = [
+            "(def f []",
+            '  "doc',
+            "(not code)",
+            'more"',
+            "  (print (",
+            "(= b 2)",
+            "",
+        ]
+        [text, first, last, _, error] = blank_at_parse_error(sep.join(lines))
+        assert (first, last) == (1, 5)
+        assert (error.msg, error.lineno, error.offset) == (
+            "'(' was never closed",
+            5,
+            10,
+        )
+        assert text.split(sep)[5:] == ["(= b 2)", ""]
+
+    def test_an_open_form_before_a_later_error_is_the_region(self):
+        # Defect: the region of a later error (a malformed string) runs
+        # back over every form since an earlier unclosed one, blanking
+        # them all, and the unclosed bracket is never reported.
+        src = '(def f []\n  (print 1\n(= a 1)\n(print "x\n(= c 2)\n'
+        [text, first, last, _, error] = blank_at_parse_error(src)
+        assert (first, last) == (1, 2)
+        assert (error.msg, error.lineno, error.offset) == ("'(' was never closed", 2, 3)
+        assert text.split("\n")[2:4] == ["(= a 1)", '(print "x']
+
+    @pytest.mark.parametrize("line", ["undefined-zz", '"text"', "x"])
+    def test_a_column_0_atom_ends_the_region(self, line):
+        # Defect: only a line opening a bracket or a quote ends the region,
+        # so the atom after a broken form is blanked with it.
+        src = "(def f []\n  (print (\n" + line + "\n(= b 2)\n"
+        [text, first, last, _, _] = blank_at_parse_error(src)
+        assert (first, last) == (1, 2)
+        assert text.split("\n")[2] == line
+
+    def test_the_forms_read_in_the_region_come_with_it(self):
+        # Defect: the broken form's own text is lost, so the names it binds
+        # get no placeholder and their uses are falsely undefined.
+        src = "(= a 1)\n(def h [x]\n  (print (\n(h 1)\n"
+        [_, first, _, forms, _] = blank_at_parse_error(src)
+        assert first == 2
+        [form] = forms
+        assert [str(node) for node in form.list] == ["def", "h", "[x]"]

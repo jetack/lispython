@@ -273,53 +273,169 @@ def split_lines(src, keepends=False):
 
 
 # What no top-level form or atom starts with at column 0 (a line of
-# whitespace, a comment, a closer, an empty line), and what a line opening
-# a form there starts with: blank_top_level_form reads both.
+# whitespace, a comment, a closer, an empty line): blank_top_level_form
+# ends a region before the first later line starting with anything else.
 _NO_FORM_START = " \t\f\r\n;)]}"
-_FORM_OPENING = "([{'`"
 _UNBLANKED_RE = re.compile("[^ \r\n]")
 _BLANKABLE_RE = re.compile("[^\r\n]")
 
 
-def blank_top_level_form(src, lineno):
-    """``(text, first, last)``: src with the top-level form holding its line
-    ``lineno`` (1-based, as an error places it) blanked, every character but
-    a line break replaced by a space so every other position stays where it
-    was, and the 1-based first and last lines blanked; None when that text
-    is blank already or lineno is no line.
+def blank_top_level_form(src, error):
+    """``(text, first, last, forms, error)`` for ``error``, the first parse
+    error of src: src with the top-level form holding the error blanked,
+    every character but a line break replaced by a space so every other
+    position stays where it was, the 1-based first and last lines blanked,
+    the forms the reader read in them (_region_forms), and the error the
+    region is for (``error`` or an earlier one, see below); None when that
+    text is blank already or the error is on no line.
 
-    The form is read by indentation alone, with no tokenizing (as parinfer
-    and clj-kondo recover a broken buffer): it starts on the last line at or
-    before lineno whose first character starts a form or an atom (never
-    whitespace, ``;`` or a closer), else on the first line, and it runs to
-    just before the first line after lineno whose first character opens a
-    form (``( [ {`` or a quote mark), else to the end of src. A line inside
-    a multi-line string, or of a form written at column 0, that starts with
-    such a character misleads it. One pass over the lines it reads."""
+    The region starts on the last line at or before the error's whose start
+    the reader itself reads at the top level (_line_reading: between two
+    tokens, nothing open), so a line inside a multi-line string or an open
+    form never starts it, and the text before it parses as it did. An error
+    may lie past the real break: a form left open is reported only at the
+    end, so a later error (a malformed string) comes first. So where a token
+    starts a line at column 0 between the region's start and the error,
+    outside every string, with a bracket open there, that bracket is taken
+    as never closed (the error a parse of the text before that line meets)
+    and the region is the one for it, in turn; each such error lies on an
+    earlier line. The region ends just before the first line after its
+    error's whose first character starts a form or an atom (anything but
+    whitespace, ``;`` or a closer), else at the end of src: indentation
+    alone, as parinfer and clj-kondo recover a broken buffer, since past the
+    error the reading is no guide (an unclosed bracket reads every later
+    form as inside it, an unclosed string reads code as its text). So a
+    column-0 line inside a string or a form after the error ends the region
+    early; the parse after it meets that text as code and blanks it in
+    turn. Two readings of src (one to the error, one to the region's end),
+    each linear in its length."""
     line_starts = _line_starts(src)
     count = len(line_starts) - 1
-    if lineno < 1:
+    if error.lineno is None or error.lineno < 1:
         return None
-    lineno = min(lineno, count)
-
-    def first_char(line):
-        start = line_starts[line - 1]
-        # The empty last line has none; "" is in every str, so it is " ".
-        return src[start] if start < len(src) else " "
-
-    # With no line at or before lineno starting a form, from the top.
-    first = lineno
-    while first > 1 and first_char(first) in _NO_FORM_START:
-        first -= 1
+    lineno = min(error.lineno, count)
+    [tops, cuts] = _line_reading(src, lineno, line_starts)
+    top_starts = [lo for lo, _ in tops]
+    cut_lines = [line for line, _ in cuts]
+    opener = None
+    while True:
+        [_, hi] = tops[bisect_right(top_starts, lineno) - 1]
+        first = min(hi, lineno)
+        at = bisect_right(cut_lines, lineno) - 1
+        if at < 0 or cut_lines[at] <= first or cuts[at][1] is None:
+            break
+        opener = cuts[at][1]
+        lineno = opener[1]
+    if opener is not None:
+        error = _never_closed(opener)
     end = lineno + 1
-    while end <= count and first_char(end) not in _FORM_OPENING:
+    # The empty last line starts no form ("" is in every str).
+    while end <= count and src[line_starts[end - 1] : line_starts[end - 1] + 1] in (
+        _NO_FORM_START
+    ):
         end += 1
     [start, stop] = [line_starts[first - 1], min(line_starts[end - 1], len(src))]
     region = src[start:stop]
     if not _UNBLANKED_RE.search(region):
         return None
     blanked = _BLANKABLE_RE.sub(" ", region)
-    return (src[:start] + blanked + src[stop:], first, end - 1)
+    forms = _region_forms(src, start, stop)
+    return (src[:start] + blanked + src[stop:], first, end - 1, forms, error)
+
+
+class _ShownTokens(deque):
+    """Tokens for the parser's loop (_parse_tokens) that show each one it
+    takes to ``shown(token, stack, forms)`` first, stack and forms the
+    parser's as they stand before that token."""
+
+    def __init__(self, tokens, shown, stack, forms):
+        super().__init__(tokens)
+        self.shown = shown
+        self.stack = stack
+        self.forms = forms
+
+    def popleft(self):
+        token = super().popleft()
+        self.shown(token, self.stack, self.forms)
+        return token
+
+
+def _read(text, shown):
+    """``(stack, forms)``: the parser's stack and top-level forms once its
+    own loop (_parse_tokens) has read text (tokenize, which stops at a lexer
+    error) to its end or to the first token it refuses, ``shown(token,
+    stack, forms)`` called with each token before it is read, so a reading
+    is the reader's, never a second scanner's. Partial (_PARTIAL), so no
+    version gate refuses and no warning is issued a second time."""
+    stack = []
+    forms = []
+    tokens = _ShownTokens(tokenize(text), shown, stack, forms)
+    flag = _PARTIAL.set(True)
+    try:
+        _parse_tokens(text, tokens, stack, forms)
+    except Exception:
+        pass
+    finally:
+        _PARTIAL.reset(flag)
+    return [stack, forms]
+
+
+def _line_reading(src, lineno, line_starts):
+    """``(tops, cuts)`` of src's lines up to ``lineno``: tops, the ascending
+    ``(lo, hi)`` runs of lines whose start lies between two tokens with
+    nothing open (the parser's stack empty: no bracket, pending prefix or
+    f/t-string), line 1 always in one; cuts, ``(line, opener)`` for each
+    line whose first token starts it at column 0 with a character that
+    starts a form or an atom while no f/t-string is open, opener the
+    innermost bracket open there (_open_bracket), else None.
+
+    Only the text up to the end of line lineno is read (lexed alone, so a
+    token running on past it ends there): every token starting on a line
+    before lineno ends before it, since the first error lies on lineno."""
+    tops = []
+    cuts = []
+    # The line the last token shown ends on (0 before any), and how many
+    # f/t-string literals are open.
+    after = 0
+    literals = 0
+
+    def shown(token, stack, _):
+        nonlocal after, literals
+        line = token[2]["lineno"]
+        if line > after:
+            # The starts of lines after + 1 to line lie between tokens.
+            if not stack:
+                tops.append((after + 1, line))
+            if (
+                token[2]["col_offset"] == 0
+                and literals == 0
+                and src[line_starts[line - 1]] not in _NO_FORM_START
+            ):
+                cuts.append((line, _open_bracket(stack)))
+        literals += (token[1] == "interpolated-start") - (
+            token[1] == "interpolated-end"
+        )
+        after = token[2]["end_lineno"]
+
+    [stack, _] = _read(src[: min(line_starts[lineno], len(src))], shown)
+    if not stack and after < lineno:
+        tops.append((after + 1, lineno))
+    return [tops, cuts]
+
+
+def _region_forms(src, start, stop):
+    """The top-level forms the reader reads in src[start:stop], start a line
+    start it reads at the top level, the last one as far as it got at stop
+    or an error: an open Paren, Bracket or Brace keeps the children it has.
+
+    Read after only the line breaks before start, so every position is
+    src's: at a line start with nothing open the lexer and the parser are
+    as they are at the start of a text."""
+    breaks = "".join(_LINE_BREAK_RE.findall(src, 0, start))
+    [stack, forms] = _read(breaks + src[start:stop], lambda *_: None)
+    if stack and isinstance(stack[0], Expression):
+        forms.append(stack[0])
+    return forms
 
 
 def source_offset(src):
@@ -1475,30 +1591,35 @@ def _check_all_closed(stack):
     ends in a field's expression or conversion and the
     lexer stops without an error (``_Lexer._eof``); a spec on top is skipped.
     """
+    opener = _open_bracket(stack)
+    if opener is not None:
+        raise _never_closed(opener)
+
+
+def _open_bracket(stack):
+    """``(opening, lineno, col_offset)`` of the innermost bracket open on
+    the parser's ``stack`` (an open ``_Field`` as its ``{``), else None."""
     for node in reversed(stack):
         if type(node) in _OPENERS:
-            [opening, lineno, col_offset] = [
-                _OPENERS[type(node)],
-                node.lineno,
-                node.col_offset,
-            ]
-        elif isinstance(node, _Field):
-            [opening, lineno, col_offset] = [
-                "{",
-                node.position_info["lineno"],
-                node.position_info["col_offset"],
-            ]
-        else:
-            continue
-        position_info = {
-            "lineno": lineno,
-            "col_offset": col_offset,
-            "end_lineno": lineno,
-            "end_col_offset": col_offset + 1,
-        }
-        raise LispyCompileError(
-            f"'{opening}' was never closed", Symbol(opening, **position_info)
-        )
+            return (_OPENERS[type(node)], node.lineno, node.col_offset)
+        if isinstance(node, _Field):
+            info = node.position_info
+            return ("{", info["lineno"], info["col_offset"])
+    return None
+
+
+def _never_closed(opener):
+    """CPython's error for ``opener`` (_open_bracket) left open."""
+    [opening, lineno, col_offset] = opener
+    position_info = {
+        "lineno": lineno,
+        "col_offset": col_offset,
+        "end_lineno": lineno,
+        "end_col_offset": col_offset + 1,
+    }
+    return LispyCompileError(
+        f"'{opening}' was never closed", Symbol(opening, **position_info)
+    )
 
 
 # Set while parse(..., partial=True) runs: version gates are skipped.

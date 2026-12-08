@@ -483,11 +483,18 @@ def compile_unit_forms(
     list, since a list compiles form by form with no state carried between
     top-level forms (stmt_list_steps); a failed form leaves whatever its
     expansion had done to scope by then (a defmacro or require run before
-    the error). A generator, so between two forms the caller reads scope
-    (its macro table) as it stands when the next form compiles.
+    the error). The unit starts at the call and the forms compile as the
+    returned generator is read, so before the first form and between two
+    the caller reads scope (its macro table) as it stands when the next
+    form compiles.
     """
     forms = list(forms)
     _begin_unit(scope, forms, start)
+    return _forms_compiled(forms, scope, include_meta, recover)
+
+
+def _forms_compiled(forms, scope, include_meta, recover):
+    """compile_unit_forms' generator, over a unit already started."""
     for form in forms:
         try:
             statements = macroexpand_then_compile(

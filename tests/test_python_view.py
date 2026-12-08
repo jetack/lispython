@@ -242,13 +242,6 @@ class TestFailures:
         [
             ("(def f []\n  (print (\n  (return 1))\n", "'(' was never closed", (3, 3)),
             ("(def f []\n  (return 1)))\n", "unmatched ')'", (3, 14)),
-            # The string runs on to the later def's quote, which is where the
-            # whole buffer's parse fails; the error is the opening one.
-            (
-                '(def f []\n  (print "abc)\n',
-                "unterminated string literal",
-                (3, 10),
-            ),
         ],
     )
     def test_a_parse_error_blanks_only_its_top_level_form(
@@ -256,13 +249,19 @@ class TestFailures:
     ):
         # Defect: a parse error gives no view, so the rest of the buffer
         # loses every diagnostic; or the blanked text moves the positions
-        # after it; or an unclosed string is reported at the later quote it
-        # runs on to.
+        # after it.
         src = '(print "before")\n' + broken + "\n" + self.LATER_DEF
         compiled = pv.compile_buffer(src)
-        assert compiled.view.text == (
-            "print('before')\n\ndef g():\n    print('s')\n    return undefined_x"
-        )
+        assert compiled.view.text.split("\n")[2:] == [
+            "print('before')",
+            "",
+            f"def f() -> {pv.ANY_ALIAS}:",
+            "    ...",
+            "",
+            "def g():",
+            "    print('s')",
+            "    return undefined_x",
+        ]
         [(region, error)] = compiled.failures
         assert isinstance(region, pv.BlankedRegion)
         assert error.msg.startswith(message)
@@ -286,6 +285,49 @@ class TestFailures:
             for form, _ in compiled.failures
         ] == [("BlankedRegion", 1, 0), ("Paren", 4, 5), ("BlankedRegion", 5, 0)]
 
+    def test_a_broken_form_keeps_the_names_it_binds_where_it_lies(self):
+        # Defect: a blanked form leaves nothing in the view, so every use of
+        # the def or name it binds is a false "not defined" (or "unbound",
+        # with its stand-in after the use); or the stand-in is positioned
+        # beyond its name, where a backend diagnostic lands on user code.
+        src = "(= a 1)\n(def h [x]\n  (print (\n(= v (\n(print (h 1) v)\n"
+        compiled = pv.compile_buffer(src)
+        lines = compiled.view.text.split("\n")
+        assert lines[2:] == [
+            "a = 1",
+            "",
+            f"def h(x: {pv.ANY_ALIAS}) -> {pv.ANY_ALIAS}:",
+            "    ...",
+            f"v = {pv.ANY_VALUE}",
+            "print(h(1), v)",
+        ]
+        # The stand-in's name maps onto the user's v (1-based line 4).
+        row = lines.index(f"v = {pv.ANY_VALUE}") + 1
+        assert pv.lpy_range(compiled.view, src, (row, 0), (row, 1)) == ((4, 3), (4, 4))
+
+    def test_a_column_0_docstring_line_is_no_form(self):
+        # Defect: blanking cuts at a column-0 line inside the docstring, so
+        # each half is a false unterminated string, its text compiles as
+        # code, and the real unclosed bracket is never reported.
+        src = '(def f []\n  "doc\n(not code)\nmore"\n  (print (\n(= b 2)\n'
+        compiled = pv.compile_buffer(src)
+        [(region, error)] = compiled.failures
+        assert (error.msg, error.lineno, error.offset) == (
+            "'(' was never closed",
+            5,
+            10,
+        )
+        assert (region.lineno, region.end_lineno) == (1, 6)
+        assert "not" not in compiled.view.text
+        assert compiled.view.text.endswith("\nb = 2")
+
+    def test_a_column_0_atom_after_a_broken_form_stays_in_the_view(self):
+        # Defect: only a column-0 bracket or quote ends the blanked region,
+        # so an atom there is blanked with the broken form.
+        src = "(def f []\n  (print (\nundefined-zz\n(= b 2)\n"
+        compiled = pv.compile_buffer(src)
+        assert compiled.view.text.split("\n")[-2:] == ["undefined_zz", "b = 2"]
+
     def test_blanking_broken_forms_is_bounded_and_linear(self, time_bound):
         # Defect: a round per line, per form or per nesting level that
         # re-reads the whole buffer, or a round that blanks nothing new and
@@ -298,8 +340,12 @@ class TestFailures:
         assert compiled.view.text.count("def g(x):") == 400
         [(region, _)] = compiled.failures
         assert region.lineno == 401
+        # Each stray closer is at the top level: one round blanks them all.
         compiled = pv.compile_buffer("(\n" * 2000 + ")\n" * 3000)
-        assert compiled.view is None
+        assert compiled.failures[-1][0].lineno == 4001
+        # A form left open on every line, found one per round behind the
+        # string error that comes first, runs out of rounds.
+        assert pv.compile_buffer("(\n" * 300 + '"x\n').view is None
 
     @pytest.mark.parametrize(
         "src",
@@ -591,6 +637,33 @@ class TestFailures:
         assert f"    y = 1 + {pv.ANY_VALUE}" in lines and "    return y" in lines
         [(form, _)] = compiled.failures
         assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 2)")
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "(match x (case (bad-mac 1) 1))",
+            "(def (bad-mac 1) [] 1)",
+            "(fn [(bad-mac 1)] 1)",
+            "(import (bad-mac 1))",
+            "(from m [(bad-mac 1)])",
+            "(= (bad-mac 1) 1)",
+            "((bad-mac 1) 2)",
+        ],
+    )
+    def test_a_raising_macro_call_in_a_checked_slot_reports_its_own_error(
+        self, statement
+    ):
+        # Defect: the call's stand-in reaches a slot whose shape is checked
+        # (a pattern, a def's name, a parameter, an import name), which
+        # refuses it with a shape error ("pattern expected", "expects a
+        # name") where lpy reports the macro's own error; or the error is
+        # placed at the statement, not the call.
+        src = self.RAISING_MACRO + statement + "\n(= y 2)"
+        compiled = pv.compile_buffer(src)
+        [(form, error)] = compiled.failures
+        assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 1)")
+        assert isinstance(error, ValueError) and str(error) == "boom"
+        assert compiled.view.text.endswith("y = 2")
 
     def test_a_raising_macro_call_never_recovers_outside_the_lsp(self):
         # Defect: the stand-in for a failed call reaches a real compile,

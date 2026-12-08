@@ -2399,16 +2399,18 @@ def test_a_raising_macro_call_keeps_its_defs_backend_diagnostics(
     [
         ("(def f []\n  (print (\n  (return 1))\n", (2, "(print")),
         ("(def f []\n  (return 1)))\n", (2, ")")),
-        ('(def f []\n  (print "abc)\n', (2, '"')),
+        ('(def f []\n  "doc\n(not code)\nmore"\n  (print (\n', (5, "(")),
     ],
-    ids=["unclosed paren", "extra paren", "unclosed string"],
+    ids=["unclosed paren", "extra paren", "column-0 docstring line"],
 )
 def test_a_parse_error_keeps_the_rest_of_the_buffers_backend_diagnostics(
     run_on_loop, real_backends, backend_project, monkeypatch, broken, mark
 ):
     # Defect: a parse error publishes only itself, so the backend's
     # diagnostics on the forms around the broken one are lost; or they land
-    # off their word once the broken form is blanked.
+    # off their word once the broken form is blanked; or a column-0 line in
+    # a docstring is taken for a form, which cuts the string in two (false
+    # unterminated strings, its text compiled as code).
     source = (
         "(print undefined-a)\n"
         + broken
@@ -2420,6 +2422,19 @@ def test_a_parse_error_keeps_the_rest_of_the_buffers_backend_diagnostics(
     assert own == [mark]
     later = broken.count("\n") + 3
     assert found == [(0, "undefined-a"), (later, "undefined-b")]
+
+
+def test_a_parse_error_keeps_the_names_its_form_binds(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: the broken form's text is blanked with nothing in its place,
+    # so each use of the def or name it binds is a false "not defined".
+    source = "(def h [x]\n  (print (\n(= v (\n(print (h 1) v undefined-name)\n"
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert [line for line, _ in own] == [1, 2]
+    assert found == [(3, "undefined-name")]
 
 
 def test_a_failed_return_or_yield_keeps_what_its_function_returns(
