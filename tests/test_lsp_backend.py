@@ -30,7 +30,11 @@ from lsprotocol import types as lsp
 from pygls.lsp.client import LanguageClient
 
 import lispy  # noqa: F401  (registers the .lpy importer)
-from tests.lsp_backends import REAL_BACKENDS, SEARCH_ENVIRONMENT_BACKENDS
+from tests.lsp_backends import (
+    EXACT_SEARCH_BACKENDS,
+    REAL_BACKENDS,
+    SEARCH_ENVIRONMENT_BACKENDS,
+)
 
 backend = importlib.import_module("lispy.lsp.backend")
 pv = importlib.import_module("lispy.lsp.python_view")
@@ -1508,7 +1512,9 @@ def test_real_backend_follows_a_config_a_save_changed(project, tmp_path, name):
     assert after == [lsp.DiagnosticSeverity.Error]
 
 
-@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+# Not ty: the root utils.py, a search path, wins over scripts/utils.py beside
+# the script (TASK-1737, case a).
+@pytest.mark.parametrize("name", list(EXACT_SEARCH_BACKENDS))
 def test_real_backend_searches_a_script_directory_only_for_its_files(
     project, tmp_path, name
 ):
@@ -1619,87 +1625,6 @@ def test_a_save_that_adds_or_drops_a_search_environment_tells_the_backend(
     run_bounded(client.saved((project / "main.lpy").as_uri()))
     assert not nested.exists()
     assert config_events() == {(nested.as_uri(), lsp.FileChangeType.Deleted)}
-
-
-def test_a_ty_search_environment_comes_and_goes_as_a_workspace_folder(
-    project, tmp_path
-):
-    # Defects: ty reads a ty.toml only at a workspace folder's root, so a
-    # save that writes scripts/'s nested ty.toml while the backend runs
-    # leaves scripts/x.lpy under the default list unless scripts/ is
-    # announced as a folder, before the file event that makes ty read it;
-    # or a folder whose config went is never removed, so ty keeps a stale
-    # project there.
-    client = backend.BackendClient(view_root(project, tmp_path), ["unused"], name="ty")
-    sent = []
-    client.state = "running"
-    client.process = SimpleNamespace(returncode=None)
-    client._client = SimpleNamespace(
-        workspace_did_change_watched_files=lambda p: sent.append(("files", p)),
-        workspace_did_change_workspace_folders=lambda p: sent.append(("folders", p)),
-        text_document_did_close=lambda p: sent.append(("close", p)),
-        text_document_did_open=lambda p: sent.append(("open", p)),
-    )
-    view = pathlib.Path(client.view_root.path)
-    nested = view / "scripts" / pv.TY_CONFIG
-    script = project / "scripts" / "x.lpy"
-    # ty keeps a document in the folder it was opened under, so one the
-    # backend holds in scripts/ before that folder came must be reopened.
-    opened_early = (view / "scripts" / "x.py").as_uri()
-    client._docs[script.as_uri()] = [opened_early, 7, "x = 1", None]
-    client._sent_version = 7
-
-    def folder_events():
-        return [
-            (
-                [f.uri for f in params.event.added],
-                [f.uri for f in params.event.removed],
-            )
-            for kind, params in sent
-            if kind == "folders"
-        ]
-
-    # As a start: the view written and its config files read; the only
-    # folder is the view root.
-    run_bounded(client.saved((project / "main.lpy").as_uri()))
-    assert [f.uri for f in client._folders(client._config_texts)] == [view.as_uri()]
-    sent.clear()
-    script.parent.mkdir()
-    script.write_text("(= x 1)\n")
-    run_bounded(client.saved(script.as_uri()))
-    assert nested.is_file()
-    assert folder_events() == [([nested.parent.as_uri()], [])]
-    # The folder comes before the event that tells ty its config changed.
-    told = [
-        kind
-        for kind, params in sent
-        if kind == "folders"
-        or (
-            kind == "files"
-            and any(change.uri == nested.as_uri() for change in params.changes)
-        )
-    ]
-    assert told == ["folders", "files"]
-    reopened = [
-        (kind, params.text_document.uri)
-        for kind, params in sent
-        if kind in ("close", "open")
-    ]
-    assert reopened == [("close", opened_early), ("open", opened_early)]
-    kinds = [kind for kind, _ in sent]
-    assert kinds.index("close") > kinds.index("folders")
-    [reopen] = [params for kind, params in sent if kind == "open"]
-    assert reopen.text_document.text == "x = 1"
-    assert reopen.text_document.version > 7
-    assert [f.uri for f in client._folders(client._config_texts)] == [
-        view.as_uri(),
-        nested.parent.as_uri(),
-    ]
-    sent.clear()
-    script.unlink()
-    run_bounded(client.saved((project / "main.lpy").as_uri()))
-    assert not nested.exists()
-    assert folder_events() == [([], [nested.parent.as_uri()])]
 
 
 def unsaved_script_backends(project, tmp_path):
@@ -3396,7 +3321,8 @@ def test_real_backend_resolves_an_import_of_a_root_script_linked_out(tmp_path, n
     assert not any("helper" in m and "nowhere" not in m for m in found), found
 
 
-@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+# Not ty: it looks beside the link, not the real file (TASK-1737, case c).
+@pytest.mark.parametrize("name", list(EXACT_SEARCH_BACKENDS))
 def test_real_backend_resolves_an_lpy_sibling_of_a_script_linked_out(tmp_path, name):
     # Defect: /out, the real directory of proj/scripts/t.lpy -> /out/t.lpy,
     # is searched as itself, where sib.lpy has no .py, so the backend

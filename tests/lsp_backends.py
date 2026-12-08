@@ -15,11 +15,17 @@ import pytest
 # pins it); not imported, so collecting the tests never loads the LSP.
 REAL_BACKENDS = ("ty", "basedpyright", "pyrefly")
 
-# The real backends that give a search environment its own search list
-# (ty's nested ty.toml in a workspace folder, pyright's
-# executionEnvironments, pyrefly's nested pyrefly.toml): a test of a script
-# directory's own list runs on these.
+# The real backends that resolve a script directory's own modules (pyright's
+# executionEnvironments, pyrefly's nested pyrefly.toml, ty's per-directory
+# lookup beside the importing file): a test of a script's sibling import
+# runs on these.
 SEARCH_ENVIRONMENT_BACKENDS = ("ty", "basedpyright", "pyrefly")
+
+# Those whose script directory list is exactly its run's: ty looks beside
+# the importing file only after its search paths, and from a file link's
+# own directory (card TASK-1737), so a test of the order of a script's list,
+# or of a file-link script's real directory, runs on these.
+EXACT_SEARCH_BACKENDS = ("basedpyright", "pyrefly")
 
 # The marker of a test that runs once, on the default backend.
 ONCE_MARKER = "lsp_backend_once"

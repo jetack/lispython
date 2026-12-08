@@ -3206,8 +3206,8 @@ class TestShadows:
         assert self.ty_config(project, root) == {
             "environment": {
                 "python": sys.executable,
-                "root": [],
-                "extra-paths": [str(root), str(project)],
+                "root": [str(root), str(project)],
+                "extra-paths": [],
             },
             "rules": {"possibly-unresolved-reference": "warn", "all": "error"},
         }
@@ -3234,46 +3234,23 @@ class TestShadows:
         (project / "ty.toml").write_text('[rules]\nunresolved-reference = "error"\n')
         config = self.ty_config(project, root, check_types=False)
         assert config["rules"] == {"all": "ignore"}
-        assert config["environment"]["extra-paths"] == [str(root), str(project)]
+        assert config["environment"]["root"] == [str(root), str(project)]
 
-    def test_ty_gets_a_nested_config_per_search_environment(self, tmp_path):
-        # Defects: ty gets only the root ty.toml, so scripts/x.lpy is
-        # analysed under the default list and its (import helper) of
-        # scripts/helper.py, which `lpy scripts/x.lpy` resolves, shows as
-        # unresolved; the nested file loses the interpreter or the rules; or
-        # it stays once scripts/ is no search environment, so ty keeps
-        # searching scripts/ for whatever lands there later.
+    def test_ty_searches_the_view_as_roots_and_only_site_packages_as_extra(
+        self, tmp_path
+    ):
+        # Defects: the view root is no ty root (root = []), so ty's own
+        # lookup in a script's directory, which applies only to a file under
+        # a root and under no extra-path, is off and a script's sibling
+        # import is unresolved; or a real project directory is an
+        # extra-path, which ty searches before every root, so a stale real
+        # .py beats its view shadow.
         project, root = tmp_path / "project", tmp_path / "view"
-        self.write(project / "main.lpy", "(= y 1)")
-        self.write(project / "scripts" / "x.lpy", "(import helper)")
-        self.write(project / "scripts" / "helper.py", "h = 1")
-        (project / "ty.toml").write_text('[rules]\nunresolved-reference = "warn"\n')
-        scripts, view = project / "scripts", root / "scripts"
-        manifest = pv.ShadowManifest()
-        pv.write_shadows(str(project), str(root), manifest=manifest)
-        top = self.ty_config(project, root, environments=manifest.environments)
-        assert top["environment"]["extra-paths"] == [str(root), str(project)]
-        with open(view / pv.TY_CONFIG, "rb") as f:
-            nested = tomllib.load(f)
-        assert nested == {
-            "environment": {
-                "python": sys.executable,
-                "root": [],
-                "extra-paths": [str(view), str(scripts)],
-            },
-            "rules": {"unresolved-reference": "warn"},
-        }
-        assert pv.config_files(str(root), pv.TY_CONFIG) == sorted(
-            [str(root / pv.TY_CONFIG), str(view / pv.TY_CONFIG)]
-        )
-        # A sweep keeps it: the nested file is the view's own, no orphan.
-        pv.write_shadows(str(project), str(root), manifest=manifest)
-        assert (view / pv.TY_CONFIG).is_file()
-        # Once scripts/ holds no .lpy, its environment and nested config go.
-        (scripts / "x.lpy").unlink()
-        pv.write_shadows(str(project), str(root), manifest=manifest)
-        self.ty_config(project, root, environments=manifest.environments)
-        assert pv.config_files(str(root), pv.TY_CONFIG) == [str(root / pv.TY_CONFIG)]
+        site = project / ".venv" / "lib" / "python3.99" / "site-packages"
+        site.mkdir(parents=True)
+        environment = self.ty_config(project, root)["environment"]
+        assert environment["root"] == [str(root), str(project)]
+        assert environment["extra-paths"] == [str(site)]
 
     def test_a_refused_pyrefly_config_keeps_the_views_own_settings(
         self, tmp_path, caplog

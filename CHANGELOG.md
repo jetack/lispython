@@ -70,13 +70,11 @@ follows [Semantic Versioning](https://semver.org/).
   reported. Setting the `pythonDiagnostics` initializationOption (default
   `true`) to `false` turns them off; the backend then starts only on the
   first request that needs it (completion, hover, definition).
-- LSP: ty as a Python backend (the `lsp-ty` extra), run only when the
-  `backend` initializationOption is `"ty"`, never as a default. Its rule
-  severities come from the project's `ty.toml` `[rules]`, else
-  `[tool.ty.rules]` in `pyproject.toml` (severities only; paths and other
-  tables ignored), and `; ty: ignore[rule, ...]` silences a line. ty has no
-  per-directory search path, so a script's import of a module beside it
-  (outside the project's import roots) may show as unresolved.
+- LSP: ty as a Python backend (`backend` initializationOption `"ty"`; the
+  default, see Changed). Its rule severities come from the project's
+  `ty.toml` `[rules]`, else `[tool.ty.rules]` in `pyproject.toml`
+  (severities only; paths and other tables ignored), and
+  `; ty: ignore[rule, ...]` silences a line.
 - A Pygments lexer for lispython (`lispy.highlight.LispythonLexer`),
   registered through the `pygments.lexers` entry point under the aliases
   `lispython` and `lpy` and the `*.lpy` filename, so Markdown fences, Sphinx
@@ -368,10 +366,13 @@ follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - LSP: under ty, a script's import of a module beside it (`scripts/x.lpy`
-  importing `scripts/helper.py`, as `lpy scripts/x.lpy` does) resolves: each
-  script directory gets its own search paths, as under basedpyright and
-  pyrefly. A script linked into the project from elsewhere (a file link)
-  still takes its directory's search paths under ty and pyrefly.
+  importing `scripts/helper.py`, as `lpy scripts/x.lpy` does) resolves,
+  through ty's own lookup in the importing file's directory and those above
+  it, also for the first unsaved buffer of a new script directory. Known
+  limits under ty: a sibling module loses to a same-named module in the
+  project's search paths, a file in a subdirectory of a script directory
+  also resolves its parents' modules, and a file-link script searches its
+  link's directory; basedpyright gives each script its exact search list.
 - Completion in an f-string field after text or in a format spec
   (`f"ab{wi`, `f"{x:>{wi`, `f"{a}b{c`) completes the field's name: the word
   no longer runs back through the field's `{` into the text or spec before
