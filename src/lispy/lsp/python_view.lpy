@@ -405,23 +405,34 @@
   (def range-spans [self start end]
     "(exact, spanning) for the generated range start..end, in one pass over
      the entries: exact, the narrowest .lpy span of the node entries (never
-     a name entry) whose generated span is exactly start..end; spanning, the
+     a name entry) whose generated span is exactly start..end, less a span
+     that an entry strictly holding the range shares: such a node took the
+     span of a form around it, as macro output takes the macro call's
+     (macro_expansion_nodes), so it marks no code of its own; spanning, the
      .lpy span of the innermost entry whose generated span holds the whole
      range (a name wins a tie).  Either is None when there is none."
-    (= exact None)
+    (= candidates [])
+    (= enclosing (set))
     (= spanning None)
     (for entry in self.entries
       (= [gen-start gen-end lpy-start lpy-end name-p] entry)
       (if (or (> gen-start start) (< gen-end end))
           (continue))
-      (if (and (not name-p) (== gen-start start) (== gen-end end)
-               (or (is exact None)
-                   (_narrower-p lpy-start lpy-end False (sub exact 0) (sub exact 1) False)))
-          (= exact (, lpy-start lpy-end)))
+      (if (and (== gen-start start) (== gen-end end))
+          (if (not name-p)
+              (.append candidates (, lpy-start lpy-end)))
+          (.add enclosing (, lpy-start lpy-end)))
       (if (or (is spanning None)
               (_narrower-p gen-start gen-end name-p
                            (sub spanning 0) (sub spanning 1) (sub spanning 4)))
           (= spanning entry)))
+    (= exact None)
+    (for candidate in candidates
+      (if (and (not-in candidate enclosing)
+               (or (is exact None)
+                   (_narrower-p (sub candidate 0) (sub candidate 1) False
+                                (sub exact 0) (sub exact 1) False)))
+          (= exact candidate)))
     (return (, exact (ife (is spanning None) None (, (sub spanning 2) (sub spanning 3))))))
 
   (def _lookup [self pos from-index to-index]

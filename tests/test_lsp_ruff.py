@@ -1,0 +1,201 @@
+"""Ruff's lint findings on .lpy buffers (lispy/lsp/ruff_lint.lpy and their
+publish in server.lpy), with the real ruff of the dev extra."""
+
+import asyncio
+import importlib
+from types import SimpleNamespace
+
+import pytest
+
+import lispy  # noqa: F401  (registers the .lpy importer)
+from tests.test_lsp_backend import run_bounded
+from tests.test_lsp_diagnostics import (
+    Editor,
+    backend_diagnostics,
+    fresh_server_state,
+    until,
+)
+
+backend = importlib.import_module("lispy.lsp.backend")
+pv = importlib.import_module("lispy.lsp.python_view")
+ruff_lint = importlib.import_module("lispy.lsp.ruff_lint")
+server = importlib.import_module("lispy.lsp.server")
+
+pytestmark = pytest.mark.skipif(
+    ruff_lint.ruff_argv() is None, reason="ruff is not installed (the dev extra)"
+)
+
+
+def marks(src, path):
+    """Each finding of ruff_lint.lint on src, linted as path, as (code,
+    1-based line, the .lpy text it marks)."""
+    view = pv.compile_view(src)
+    assert view is not None
+    lines = src.split("\n")
+    found = []
+    for finding in ruff_lint.lint(view, src, str(path)):
+        (line, start), (end_line, end) = finding.span
+        assert line == end_line
+        found.append((finding.code, line, lines[line - 1][start:end]))
+    return sorted(found)
+
+
+def test_each_rule_marks_the_lpy_token(tmp_path):
+    # Defects: a finding lands on the generated columns (a hyphenated or
+    # aliased name, a default after a non-ASCII name shifts them), on the
+    # whole form, or is dropped; an aliased import's finding (on `np`)
+    # maps nowhere.
+    src = (
+        "(import os)\n"
+        "(import numpy as np)\n"
+        "(from collections [deque as my-dq])\n"
+        "(def f [αβγ :x (list) :y []]\n"
+        "  (return αβγ))\n"
+        "(def f [b]\n"
+        "  (return b))\n"
+    )
+    assert marks(src, tmp_path / "m.lpy") == [
+        ("B006", 4, "(list)"),
+        ("B006", 4, "[]"),
+        ("F401", 1, "os"),
+        ("F401", 2, "np"),
+        ("F401", 3, "my-dq"),
+        ("F811", 6, "f"),
+    ]
+
+
+def test_a_redefinition_names_the_lpy_line(tmp_path):
+    # Defect: F811's message names the first definition's line in the
+    # generated view (the unparser's blank lines move it), not the buffer's.
+    src = "(import os)\n(def f [] (return os))\n\n\n(def f [] (return 1))\n"
+    view = pv.compile_view(src)
+    [finding] = ruff_lint.lint(view, src, str(tmp_path / "m.lpy"))
+    assert finding.message == "Redefinition of unused `f` from line 2"
+
+
+def test_a_finding_in_macro_output_is_dropped(tmp_path):
+    # Defect: a finding on code a macro generated lands on the macro call
+    # (the containment fallback), marking code the user wrote and cannot
+    # change.
+    src = (
+        "(defmacro imp [] (return '(import json)))\n"
+        "(defmacro mkf [] (return '(def g [:x []] (return x))))\n"
+        "(imp)\n"
+        "(mkf)\n"
+    )
+    view = pv.compile_view(src)
+    raw = {f["code"] for f in ruff_lint.ruff_findings(view.text, None)}
+    assert {"F401", "B006"} <= raw  # ruff does report them on the view
+    assert marks(src, tmp_path / "m.lpy") == []
+
+
+def test_noqa_comments_suppress_findings(tmp_path):
+    # Defects: a ; noqa (bare, or naming the rule) is ignored, so a finding
+    # cannot be silenced; a noqa naming another rule silences this one; a
+    # file's ; ruff: noqa is ignored.
+    path = tmp_path / "m.lpy"
+    src = (
+        "(import os) ; noqa\n"
+        "(import sys) ;; noqa: F401\n"
+        "(import json) ; noqa: B006\n"
+        "(def f [:x []] (return x)) ; noqa: F401, B006\n"
+    )
+    assert marks(src, path) == [("F401", 3, "json")]
+    assert marks("; ruff: noqa\n" + src, path) == []
+    assert marks("(import re)\n; ruff: noqa: F401\n" + src, path) == []
+    assert marks("; ruff: noqa: B006\n(import re)\n", path) == [("F401", 2, "re")]
+
+
+def test_the_projects_per_file_ignores_apply(tmp_path):
+    # Defect: ruff lints the view as no file (or a .py name), so the
+    # project's per-file-ignores for its .lpy files never apply.
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.ruff.lint.per-file-ignores]\n"*.lpy" = ["F401"]\n'
+    )
+    src = "(import os)\n(def f [:x []] (return x))\n"
+    assert marks(src, tmp_path / "m.lpy") == [("B006", 2, "[]")]
+
+
+# ---------------------------------------------------------------------------
+# The server's publish
+# ---------------------------------------------------------------------------
+
+
+def ruff_published(tmp_path, monkeypatch, options):
+    """Ruff's diagnostics published for an unused import, with the backend
+    off and initializationOptions options."""
+    project = tmp_path / "project"
+    project.mkdir(parents=True)
+    folder = SimpleNamespace(uri=project.as_uri())
+    backends = backend.Backends(lambda: [folder], cache_home=str(tmp_path / "cache"))
+    backends.configure({"backend": "off", **options})
+    monkeypatch.setattr(server, "backends", backends)
+    fresh_server_state(monkeypatch)
+    editor = Editor((project / "main.lpy").as_uri())
+
+    async def scenario():
+        editor.open("(import os)\n")
+        await until(lambda: editor.published)
+
+    run_bounded(scenario())
+    return [d for d in editor.published[-1] if d.source == "ruff"]
+
+
+def test_findings_are_published_with_the_backend_off(tmp_path, monkeypatch):
+    # Defects: ruff's findings never reach the editor, or only with a
+    # backend; they lack the rule's code, its page or the unused tag.
+    [found] = ruff_published(tmp_path, monkeypatch, {})
+    assert found.code == "F401"
+    assert found.code_description.href.startswith("https://docs.astral.sh/ruff/")
+    assert found.tags == [server.lsp.DiagnosticTag.Unnecessary]
+    assert (found.range.start.line, found.range.start.character) == (0, 8)
+
+
+def test_the_option_and_a_missing_ruff_turn_it_off(tmp_path, monkeypatch):
+    # Defects: ruffDiagnostics false is ignored; a server with no ruff
+    # installed fails the publish instead of publishing the rest.
+    assert ruff_published(tmp_path / "a", monkeypatch, {"ruffDiagnostics": False}) == []
+    monkeypatch.setattr(ruff_lint, "ruff_argv", lambda: None)
+    assert ruff_published(tmp_path / "b", monkeypatch, {}) == []
+
+
+def test_a_finding_a_real_backend_reports_shows_once(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: an unused import shows twice, ruff's F401 beside basedpyright's
+    # or pyrefly's unused-import hint on the same name; under ty, which has
+    # no such hint, ruff's is the one shown.
+    name = real_backends.name
+    monkeypatch.setattr(
+        real_backends, "on_diagnostics", server.backend_diagnostics_arrived
+    )
+    monkeypatch.setattr(server, "backends", real_backends)
+    fresh_server_state(monkeypatch)
+    editor = Editor((backend_project / "ruff_once.lpy").as_uri())
+
+    async def scenario():
+        try:
+            editor.open("(import os)\n(print undefined-name)\n")
+            await until(
+                lambda: (
+                    editor.published and backend_diagnostics(editor.published[-1], name)
+                ),
+                timeout=30,
+            )
+            # The unused-import hint comes in the same publish; give a
+            # straggler a moment.
+            await asyncio.sleep(0.5)
+            return editor.published[-1]
+        finally:
+            server.did_close(editor, SimpleNamespace(text_document=editor.document))
+
+    diagnostics = run_on_loop(scenario())
+    on_os = [
+        (d.source, d.code)
+        for d in diagnostics
+        if (d.range.start.line, d.range.start.character, d.range.end.character)
+        == (0, 8, 10)
+    ]
+    assert len(on_os) == 1, on_os
+    if name == "ty":
+        assert on_os == [("ruff", "F401")]
