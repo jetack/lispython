@@ -3716,7 +3716,7 @@
    list: a root-level script linked out of the project gets the default list,
    a link beside plain scripts takes theirs, a directory of only link scripts
    takes the first link's, which is wrong for any link that searches
-   elsewhere; each is a false unresolved import under pyrefly only (the
+   elsewhere; each is a false unresolved import under pyrefly and ty only (the
    backend's analysis alone: the link script's own lispython compile still
    searches its own directories).  No config shape fixes it (a directory has
    one list, and a union of runs is forbidden).  When
@@ -3853,8 +3853,8 @@
    more is removed.  file-environments is unused: [[overrides]] takes only
    rules and a workspace folder is a directory, so a file-link script
    takes its directory's list, as under pyrefly (see write-pyrefly-config:
-   a false unresolved import under ty only, never in the script's own
-   compile).  A view root that overlaps the project is a ValueError; the
+   a false unresolved import in the backend's analysis alone, never in the
+   script's own compile).  A view root that overlaps the project is a ValueError; the
    writes hold the view root's lock.  Returns the root file's path
    (config-files lists them all)."
   (_refuse-overlap project-root view-root)

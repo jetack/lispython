@@ -566,12 +566,14 @@ async def until(predicate, timeout=10):
 @pytest.fixture
 def fake_served(tmp_path, monkeypatch):
     """(editor, backends) over a project whose backend is the fake, as
-    basedpyright, with the server's state fresh."""
+    basedpyright (ty and pyrefly not installed), with the server's state
+    fresh."""
     project = tmp_path / "project"
     project.mkdir()
     (project / "main.lpy").write_text("(= y 1)\n")
     script = tmp_path / "fake_backend.py"
     script.write_text(FAKE_SERVER)
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
     monkeypatch.setitem(
         backend.BACKENDS, "basedpyright", lambda: [sys.executable, str(script)]
@@ -2043,7 +2045,7 @@ def preset_server(
         script = tmp_path / "fake_backend.py"
         script.write_text(FAKE_SERVER)
         argv = [sys.executable, str(script)]
-    for other in ("pyrefly", "basedpyright"):
+    for other in ("ty", "pyrefly", "basedpyright"):
         installed = argv if other == name else None
         monkeypatch.setitem(backend.BACKENDS, other, lambda a=installed: a)
     monkeypatch.setattr(

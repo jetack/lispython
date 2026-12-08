@@ -33,6 +33,11 @@ def on(*names):
 
 basedpyright_only = on("basedpyright")
 
+# A stubbed-answer test of the completion answer cache (server.lpy,
+# CompletionCache): it needs a backend whose answers are kept, so never ty,
+# whose answers never are (backend.COMPLETIONS_PER_WORD).
+kept_answers = on("basedpyright")
+
 
 def once(test):
     """Run the test on the default backend only (the first installed of

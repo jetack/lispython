@@ -17,7 +17,7 @@ import pytest
 from lsprotocol import types as lsp
 
 import lispy  # noqa: F401  (registers the .lpy importer)
-from tests.lsp_backends import basedpyright_only, once
+from tests.lsp_backends import basedpyright_only, kept_answers, once
 
 server = importlib.import_module("lispy.lsp.server")
 backend = importlib.import_module("lispy.lsp.backend")
@@ -1224,7 +1224,7 @@ def test_a_lone_sign_is_the_word_a_completion_replaces():
     assert applied == "(->)"
 
 
-@once
+@kept_answers
 def test_keystrokes_in_one_word_ask_the_backend_once(
     merged, backend_requests, answer_at
 ):
@@ -1248,7 +1248,7 @@ def test_keystrokes_in_one_word_ask_the_backend_once(
     assert requests_after("(= my-var 2)\n(print m my|) 1") == 5
 
 
-@once
+@kept_answers
 def test_an_incomplete_list_is_kept(merged, backend_requests, answer_at):
     # Defect: a list the backend marked incomplete is not kept, so with
     # pyrefly and basedpyright, which mark every answer so, each keystroke
@@ -1263,7 +1263,7 @@ def test_an_incomplete_list_is_kept(merged, backend_requests, answer_at):
     assert "my-var" in by_label(answer.items)
 
 
-@once
+@kept_answers
 def test_a_kept_answer_drops_the_word_typed_now_from_the_local_list(
     merged, backend_requests, answer_at
 ):
@@ -1360,7 +1360,7 @@ def push_buffer(uri, path):
     return lambda client: client.push_buffer(uri, source, view)
 
 
-@once
+@kept_answers
 @pytest.mark.parametrize("pushed", ["other", "own"])
 def test_a_buffer_pushed_to_the_backend_drops_the_other_kept_answers(
     kept_answer, run_on_loop, real_backends, backend_project, pushed
@@ -1389,7 +1389,7 @@ def close_document(backends, run_on_loop, uri):
     run_on_loop(close())
 
 
-@once
+@kept_answers
 def test_a_sync_that_sends_nothing_keeps_the_other_kept_answers(
     kept_answer, run_on_loop, real_backends, backend_project
 ):
@@ -1412,7 +1412,7 @@ def test_a_sync_that_sends_nothing_keeps_the_other_kept_answers(
     assert sent == 1
 
 
-@once
+@kept_answers
 def test_a_cursor_view_sent_to_the_backend_drops_the_other_kept_answers(
     kept_answer, run_on_loop, real_backends, backend_project
 ):
@@ -1476,7 +1476,7 @@ def test_a_kept_answer_never_serves_a_backend_that_is_not_running():
     assert cache.get("file:///a.lpy", client, "key", "my-v", 1) is None
 
 
-@once
+@kept_answers
 def test_a_save_drops_the_kept_answers(kept_answer, backend_project):
     # Defect: an answer kept for a word outlives a save, after which the
     # backend reads the saved file and the shadows it rewrote (a macro
@@ -1485,7 +1485,7 @@ def test_a_save_drops_the_kept_answers(kept_answer, backend_project):
     assert kept_answer(lambda client: client.saved(main)) == 2
 
 
-@once
+@kept_answers
 def test_a_close_drops_the_kept_answers(kept_answer, backend_project):
     # Defect: an answer kept for a word outlives the close of another
     # document, after which the backend reads that file from disk.
@@ -1497,7 +1497,7 @@ def test_a_close_drops_the_kept_answers(kept_answer, backend_project):
     assert kept_answer(lambda client: server.did_close(ls, params)) == 2
 
 
-@once
+@kept_answers
 @pytest.mark.parametrize("spared", [False, True], ids=["dropped", "spared"])
 def test_an_invalidate_during_the_request_drops_its_answer(
     merged, backend_requests, answer_at, backend_project, spared
@@ -1520,7 +1520,7 @@ def test_an_invalidate_during_the_request_drops_its_answer(
     assert len(backend_requests.sent) == (1 if spared else 2)
 
 
-@once
+@kept_answers
 def test_a_moved_macro_epoch_drops_the_kept_answer(
     merged, backend_requests, answer_at, monkeypatch
 ):
@@ -1537,7 +1537,7 @@ def test_a_moved_macro_epoch_drops_the_kept_answer(
     assert len(backend_requests.sent) == 2
 
 
-@once
+@kept_answers
 def test_a_changed_module_naming_drops_the_kept_answer(
     merged, backend_requests, answer_at, monkeypatch
 ):
