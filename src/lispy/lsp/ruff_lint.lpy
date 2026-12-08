@@ -53,8 +53,10 @@
 ;; ; ruff: noqa or ; ruff: noqa: F401, as ruff reads # noqa and # ruff: noqa
 ;; in Python; group 1 is the rule list.  The view has no comments (unparse
 ;; drops them), so ruff never sees these: the mapped findings are dropped
-;; here (comment-directives, the reader's own comments).
-(= _RULE-LIST "(?:\\s*:\\s*([A-Z]+[0-9]+(?:[\\s,]+[A-Z]+[0-9]+)*))?(?!\\w)")
+;; here (comment-directives, the reader's own comments).  A colon with no
+;; rule list after it (; noqa:, ; ruff: noqa: invalid) matches nothing, so
+;; it suppresses nothing, as ruff keeps the findings then.
+(= _RULE-LIST "(?:\\s*:\\s*([A-Z]+[0-9]+(?:[\\s,]+[A-Z]+[0-9]+)*))?(?!\\w)(?!\\s*:)")
 (= NOQA (re.compile (+ "(?:^|;)\\s*(?i:noqa)" _RULE-LIST)))
 (= FILE-NOQA (re.compile (+ "(?:^|;)\\s*(?i:ruff)\\s*:\\s*(?i:noqa)" _RULE-LIST)))
 
@@ -110,27 +112,33 @@
   (return (, (sub location "row") (- (sub location "column") 1))))
 
 ;; F811's message names the first definition by its line in the view:
-;; Redefinition of unused `f` from line 6.  Group 1 is the message up to the
-;; quoted name, group 2 the name, group 3 the line.
-(= _FROM-LINE (re.compile "^(.*`([^`]+)`) from line (\\d+)$"))
+;; Redefinition of unused `f` from line 6 (0.17 goes on: `f` redefined
+;; here).  Group 1 is the message up to the quoted name, group 2 the name,
+;; group 3 the line, group 4 the rest.
+(= _FROM-LINE (re.compile "^(.*?`([^`]+)`) from line (\\d+)(.*)$" re.DOTALL))
 
 (def _lpy-message [message view source]
   "message with a line of the view it names (F811's from line N) as the
    .lpy line of the name it quotes on that line, or with the clause
-   dropped when that name maps nowhere."
+   dropped when that is not one line: the name maps nowhere, or its
+   occurrences there map to several .lpy lines (from f import f, its
+   module and its binding on two lines), since ruff names no column."
   (= m (.match _FROM-LINE message))
   (if (is m None)
       (return message))
-  (= [head name line] [(.group m 1) (.group m 2) (int (.group m 3))])
-  (if (and (>= line 1) (<= line (len view.lines)))
-      (do (= word (re.search (+ "(?<![\\w.])" (re.escape name) "(?!\\w)")
-                             (sub view.lines (- line 1))))
-          (if (is-not word None)
-              (do (= span (lpy-diagnostic-range view source (, line (.start word))
-                                                (, line (.end word)) True))
-                  (if (is-not span None)
-                      (return f"{head} from line {(sub (sub span 0) 0)}"))))))
-  (return head))
+  (= [head name line tail] [(.group m 1) (.group m 2) (int (.group m 3)) (.group m 4)])
+  (if (or (< line 1) (> line (len view.lines)))
+      (return (+ head tail)))
+  (= lpy-lines (set))
+  (for word in (re.finditer (+ "(?<![\\w.])" (re.escape name) "(?!\\w)")
+                            (sub view.lines (- line 1)))
+    (= span (lpy-diagnostic-range view source (, line (.start word))
+                                  (, line (.end word)) True))
+    (if (is-not span None)
+        (.add lpy-lines (sub (sub span 0) 0))))
+  (if (== (len lpy-lines) 1)
+      (return f"{head} from line {(sub (list lpy-lines) 0)}{tail}"))
+  (return (+ head tail)))
 
 (def lint [view source path]
   "The Findings of RULES on view, the full PythonView of the .lpy source

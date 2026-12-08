@@ -3,11 +3,13 @@ publish in server.lpy), with the real ruff of the dev extra."""
 
 import asyncio
 import importlib
+import re
 from types import SimpleNamespace
 
 import pytest
 
 import lispy  # noqa: F401  (registers the .lpy importer)
+from lispy.core.compiler import features
 from tests.test_lsp_backend import run_bounded
 from tests.test_lsp_diagnostics import (
     Editor,
@@ -64,13 +66,57 @@ def test_each_rule_marks_the_lpy_token(tmp_path):
     ]
 
 
+def spans(src, path):
+    """(code, .lpy span) of each finding of ruff_lint.lint on src."""
+    view = pv.compile_view(src)
+    return sorted((f.code, f.span) for f in ruff_lint.lint(view, src, str(path)))
+
+
+def test_an_alias_spelled_as_its_name_marks_the_right_token(tmp_path):
+    # Defects: with the alias spanning `name as asname`, F401 on the bound
+    # xml lands on the xml of xml.etree (beside the backends' hint on the
+    # alias: shown twice), and a diagnostic on the imported name
+    # (an unresolved module) lands on the alias.
+    src = "(import xml.etree as xml)\n"
+    assert spans(src, tmp_path / "m.lpy") == [("F401", ((1, 21), (1, 24)))]
+    src = "(import nonexistent as nonexistent)\n"
+    view = pv.compile_view(src)
+    start = view.text.index("nonexistent")
+    name = pv.lpy_diagnostic_range(
+        view, src, (1, start), (1, start + len("nonexistent")), False
+    )
+    assert name == ((1, 8), (1, 19))
+
+
+@pytest.mark.skipif(
+    not features.import_has_is_lazy(), reason="lazy import needs Python 3.15"
+)
+def test_a_lazy_import_keeps_the_buffers_findings(tmp_path):
+    # Defect: a ruff that cannot parse `lazy import` reports only a syntax
+    # error, so the whole buffer loses its findings.
+    src = "(lazy-import os)\n(import sys)\n"
+    assert marks(src, tmp_path / "m.lpy") == [("F401", 1, "os"), ("F401", 2, "sys")]
+
+
 def test_a_redefinition_names_the_lpy_line(tmp_path):
     # Defect: F811's message names the first definition's line in the
     # generated view (the unparser's blank lines move it), not the buffer's.
     src = "(import os)\n(def f [] (return os))\n\n\n(def f [] (return 1))\n"
     view = pv.compile_view(src)
     [finding] = ruff_lint.lint(view, src, str(tmp_path / "m.lpy"))
-    assert finding.message == "Redefinition of unused `f` from line 2"
+    assert re.findall(r"line \d+", finding.message) == ["line 2"]
+
+
+def test_a_redefinition_names_no_line_it_cannot_tell(tmp_path):
+    # Defect: the first match of the name on ruff's generated line is taken
+    # for the binding, so `from f import f` names the module's .lpy line,
+    # not the imported name's.
+    src = "(from f\n  [f])\n(def f [] (return 1))\n"
+    view = pv.compile_view(src)
+    found = ruff_lint.lint(view, src, str(tmp_path / "m.lpy"))
+    [finding] = [f for f in found if f.code == "F811"]
+    assert finding.message.startswith("Redefinition of unused `f`")
+    assert "line" not in finding.message
 
 
 def test_a_finding_in_macro_output_is_dropped(tmp_path):
@@ -104,6 +150,15 @@ def test_noqa_comments_suppress_findings(tmp_path):
     assert marks("; ruff: noqa\n" + src, path) == []
     assert marks("(import re)\n; ruff: noqa: F401\n" + src, path) == []
     assert marks("; ruff: noqa: B006\n(import re)\n", path) == [("F401", 2, "re")]
+
+
+def test_a_noqa_with_no_rule_list_after_its_colon_suppresses_nothing(tmp_path):
+    # Defect: `; noqa:` or `; ruff: noqa: invalid` reads as a bare noqa and
+    # hides every finding, where ruff keeps them all.
+    path = tmp_path / "m.lpy"
+    src = "(import os) ; noqa:\n(import sys) ; noqa: invalid\n"
+    assert marks(src, path) == [("F401", 1, "os"), ("F401", 2, "sys")]
+    assert marks("; ruff: noqa: invalid\n(import re)\n", path) == [("F401", 2, "re")]
 
 
 def test_the_projects_per_file_ignores_apply(tmp_path):

@@ -494,7 +494,7 @@
                (<= 0 col (len (sub lines (- line 1))))
                (<= 0 end-col (len (sub lines (- end-line 1)))))))
 
-(def _lpy-name-span [lines span name]
+(def _lpy-name-span [lines span name :place None]
   "The .lpy span spelling Python name name within node span span, or None.
    The spelling sits at no fixed place: a dotted symbol or (. x a) ends the
    node with it, a method call (.ff x) starts it right after the dot, a
@@ -502,15 +502,21 @@
    so each place is tried and the one that spells name (_spells-p) wins.  span
    lies inside lines (_in-buffer-p).  The words are read with no context scan
    (completion-word-span's before None): the node is code the reader read,
-   and a scan of the buffer per node would make the map quadratic."
+   and a scan of the buffer per node would make the map quadratic.  place
+   \"start\" or \"end\" tries that end of span alone: an alias spans
+   `name as asname`, and the two may be spelled alike (import x as x)."
   (= [[line col] [end-line end-col]] span)
   (= text (sub lines (- line 1)))
-  (if (and (== line end-line) (_spells-p (sub text [: col end-col]) name))
+  (if (and (!= place "end") (== line end-line)
+           (_spells-p (sub text [: col end-col]) name))
       (return (, (, line col) (, line end-col))))
   (= end-text (sub lines (- end-line 1)))
   (= start (sub (completion-word-span end-text end-col None) 1))
-  (if (and (< start end-col) (_spells-p (sub end-text [: start end-col]) name))
+  (if (and (!= place "start") (< start end-col)
+           (_spells-p (sub end-text [: start end-col]) name))
       (return (, (, end-line start) (, end-line end-col))))
+  (if (== place "end")
+      (return None))
   (= start (ife (and (< col (len text)) (in (sub text col) ".:")) (+ col 1) col))
   (= end (sub (completion-word-span text start None) 2))
   (if (and (< start end) (_spells-p (sub text [: start end]) name))
@@ -576,12 +582,23 @@
         (.append placeholders gen))
     (if (is-not gen None)
         (do (.append entries (, (sub gen 0) (sub gen 1) (sub lpy 0) (sub lpy 1) False))
+            (= alias (isinstance b ast.alias))
             (= named (_gen-name-span b gen))
             (if (is-not named None)
-                (do (= lpy-name (_lpy-name-span lines lpy (sub named 1)))
+                (do (= lpy-name (_lpy-name-span lines lpy (sub named 1)
+                                                :place (ife alias "start" None)))
                     (if (is-not lpy-name None)
                         (.append entries
                           (, (sub (sub named 0) 0) (sub (sub named 0) 1)
+                             (sub lpy-name 0) (sub lpy-name 1) True)))))
+            ;; An alias's asname ends its span (`name as asname`): an entry
+            ;; of its own, so a diagnostic on the bound name marks it.
+            (if (and alias b.asname)
+                (do (= [end-line end-col] (sub gen 1))
+                    (= lpy-name (_lpy-name-span lines lpy b.asname :place "end"))
+                    (if (is-not lpy-name None)
+                        (.append entries
+                          (, (, end-line (- end-col (len b.asname))) (, end-line end-col)
                              (sub lpy-name 0) (sub lpy-name 1) True)))))))
     (if leaf
         (continue))
