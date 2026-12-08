@@ -1190,8 +1190,10 @@
   ;; about 10 ms that runs no user macro, so to-thread (a shared worker) is
   ;; safe, unlike a compile (compile-or-give-up).
   (= lint (ife (and (is-not run.view None) backends.ruff-diagnostics)
-               (asyncio.ensure-future (asyncio.to-thread ruff-diagnostics doc run.view
-                                                         :failed (bool compiled.failures)))
+               (asyncio.ensure-future
+                 (asyncio.to-thread ruff-diagnostics doc run.view
+                                    :failed-names (ruff-lint.failed-names
+                                                    compiled.failures run.view)))
                None))
   (if (and (is-not run.view None)
            (.document-changed backends doc.uri doc.source run.view))
@@ -3705,18 +3707,19 @@
                        [lsp.DiagnosticTag.Unnecessary]
                        None))))
 
-(def ruff-diagnostics [doc view :failed False]
+(def ruff-diagnostics [doc view :failed-names (frozenset)]
   "Ruff's findings on view, the full view of doc (a snapshot), as the
    editor's diagnostics (ruff_lint.lint, linted as doc's document-path;
-   failed: a form of it failed to compile); [] when the lint fails
-   (logged).  Run in a thread: it waits on ruff."
+   failed-names: ruff_lint.failed-names of doc's compile failures); []
+   when the lint fails (logged).  Run in a thread: it waits on ruff."
   (try
     (= path (to-fs-path doc.uri))
     (if (is-not path None)
         (= path (document-path path (workspace-folders))))
     (= lines (source-lines doc.source))
     (return [(ruff-diagnostic doc lines finding)
-             for finding in (ruff-lint.lint view doc.source path :failed failed)])
+             for finding in (ruff-lint.lint view doc.source path
+                                            :failed-names failed-names)])
     (except [Exception]
       (.exception logger "lispython LSP: ruff lint failed for %s" doc.uri)
       (return (list)))))
