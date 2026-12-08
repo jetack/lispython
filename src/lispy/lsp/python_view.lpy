@@ -1128,23 +1128,31 @@
    raised where no value stands in (a target, a call's head), found in
    form; any other is error as it is."
   (= call (getattr error "failed_call" None))
-  (when (and (is call None) (not (isinstance error LispyCompileError)))
-    ;; Only a failed call raises an error of another type here, rarely, so
-    ;; one walk of the failed form finds it.
-    (= seen (set))
-    (= pending [form])
-    (while pending
-      (= node (.pop pending))
-      (if (in (id node) seen)
-          (continue))
-      (.add seen (id node))
-      (cond (and (isinstance node FailedMacroCall) (is node.error error))
-            (do (= call node) (break))
-            (isinstance node Expression) (.extend pending node.list)
-            (isinstance node Wrapper) (.extend pending (wrapper-forms node)))))
+  (if (and (is call None) (not (isinstance error LispyCompileError)))
+      ;; Only a failed call raises an error of another type here, rarely.
+      (= call (_failed-call form error)))
   (if (or (is call None) (is call form))
       (return (, form (ife (is call None) error call.error))))
   (return (, form (_error-at-call call))))
+
+(def _failed-call [form error]
+  "The FailedMacroCall in form whose own error is error, or the one
+   _error-at-call placed error for (its __cause__), or None: one walk of
+   form, iterative."
+  (= errors (, error (getattr error "__cause__" None)))
+  (= seen (set))
+  (= pending [form])
+  (while pending
+    (= node (.pop pending))
+    (if (in (id node) seen)
+        (continue))
+    (.add seen (id node))
+    (cond (and (isinstance node FailedMacroCall)
+               (any ((is node.error known) for known in errors)))
+          (return node)
+          (isinstance node Expression) (.extend pending node.list)
+          (isinstance node Wrapper) (.extend pending (wrapper-forms node))))
+  (return None))
 
 (def _error-at-call [call]
   "call's own error (a FailedMacroCall's) placed at call: a
@@ -1573,21 +1581,28 @@
         (return failure)))
   (return None))
 
-(def _refused-open-form [error stack]
-  "The entry of stack (open-forms) that error, the compile error of the
-   form holding the cursor (_cursor-failure), is placed at, at its bracket
-   or its head, or None: no such error, or an error at any other form,
-   which unwrapping the forms around the cursor never mends.  The innermost
-   match wins: an inner form's bracket is the head of the one around it,
-   and unwrapping the outer one first would drop it in the next round too
+(def _refused-open-form [failure stack]
+  "The entry of stack (open-forms) that failure, the (form, error) of the
+   form holding the cursor (_cursor-failure), refuses, at its bracket or
+   its head, or None: no such error, or an error at any other form, which
+   unwrapping the forms around the cursor never mends.  The error is placed
+   at the form it refuses, except a failed macro call's (_failure-at),
+   which is placed at the call while the failed form is what left the view:
+   that form's own bracket is the refused one then.  The innermost match
+   wins: an inner form's bracket is the head of the one around it, and
+   unwrapping the outer one first would drop it in the next round too
    ([(when x| is [x], never x)."
+  (= [form error] failure)
   (if (or (not (isinstance error LispyCompileError))
           (is error.lineno None) (is error.offset None))
       (return None))
-  (= position (, error.lineno (- error.offset 1)))
+  (= positions [(, error.lineno (- error.offset 1))])
+  (if (and (is-not form.lineno None) (is-not (_failed-call form error) None))
+      (.append positions (, form.lineno form.col-offset)))
   (for entry in (reversed stack)
     (if (and (== (sub entry 0) "b")
-             (in position (, (sub entry 2) (sub entry 3))))
+             (any ((in position (, (sub entry 2) (sub entry 3)))
+                   for position in positions)))
         (return entry)))
   (return None))
 
@@ -1872,7 +1887,7 @@
             (= refused (ife (or (is failure None)
                                 (isinstance (sub failure 0) BlankedRegion))
                             None
-                            (_refused-open-form (sub failure 1) stack)))
+                            (_refused-open-form failure stack)))
             (if (or (is refused None)
                     (not (<= 0 (sub refused 4) (- sentinel-start 1))))
                 (return (, None macro-epoch)))

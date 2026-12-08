@@ -672,12 +672,13 @@ class TestFailures:
         "statement",
         ["(= (bad-mac 1) (len gri|d))", "(match grid (case (bad-mac 1) (len gri|d)))"],
     )
-    def test_a_cursor_in_a_statement_a_failed_call_took_out_is_in_its_failure(
+    def test_a_cursor_in_a_statement_a_failed_call_took_out_gets_a_fallback(
         self, statement
     ):
-        # Defect: the failure is recorded at the call alone while the whole
+        # Defects: the failure is recorded at the call alone while the whole
         # statement left the view, so a cursor elsewhere in it is in no
-        # failure: the cursor view neither falls back nor unwraps.
+        # failure and gets no view; or the fallback, whose error lies at the
+        # closed call, never unwraps the failed statement around the cursor.
         [src, line, col] = at_bar(
             self.RAISING_MACRO + "(def k [grid] " + statement + ")"
         )
@@ -685,6 +686,9 @@ class TestFailures:
         [form, error] = pv._cursor_failure(compiled, line, col)
         assert (form.lineno, form.col_offset) == locate(src, statement[:2])
         assert error.msg == "boom"
+        view = pv.view_at_cursor(src, line, col)
+        assert view is not None and view.fallback
+        assert view.partial == "gri" and "len(gri)" in view.text
 
     def test_a_raising_macro_call_never_recovers_outside_the_lsp(self):
         # Defect: the stand-in for a failed call reaches a real compile,
