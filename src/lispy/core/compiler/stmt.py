@@ -163,6 +163,11 @@ def import_aliases(names, form, from_p=False):
             q.popleft()
             asname = import_name(q.popleft(), form, dotted=False)
             alias.asname = binding_name(asname)
+            # The alias spans `name as asname`, as CPython's does, so a
+            # diagnostic on the bound asname (an unused import) maps onto it.
+            end = (asname.end_lineno, asname.end_col_offset)
+            if None not in end and end > (n.lineno, n.col_offset):
+                alias.end_lineno, alias.end_col_offset = end
         elif checked:
             # Unaliased, the import binds the name, or a module path's first
             # part (import_bindings).
