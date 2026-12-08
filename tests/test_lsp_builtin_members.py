@@ -382,11 +382,11 @@ def test_the_local_builtin_answer_spells_names_as_completion_does(
 def test_a_buffer_that_does_not_compile_gives_the_local_answer(
     hover, signature_help, backend_requests
 ):
-    # A refused form before the cursor in the form holding it: neither the
-    # buffer nor its prefix compiles there, so there is no view and no
+    # A refused form before the cursor in the statement holding it: neither
+    # the buffer nor its prefix compiles there, so there is no view and no
     # request; the builtin answer stands.
     assert_local_print(
-        hover("(do (def)\n  (pri|nt 1))"), signature_help("(do (def)\n  (print |))")
+        hover("(if (def)\n  (pri|nt 1))"), signature_help("(if (def)\n  (print |))")
     )
     assert backend_requests.sent == []
 

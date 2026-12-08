@@ -896,7 +896,7 @@
    it names (error-head-span, on the reader's line, reader-line) with its
    bare msg, whose str adds a (file, line N) the range already gives; any
    other error, or one with no line, is ranged over the head of form, the
-   top-level form that raised it, when given (a macro's ValueError, a
+   statement or top-level form that raised it, when given (a macro's ValueError, a
    required module's error at its require), else the first character of
    source.  A SyntaxError of another file (other-file-location) says its msg
    with that file's absolute path, and its line when it has a lineno, since
@@ -935,8 +935,8 @@
 
 (def compute-diagnostics [source uri :compiled None :doc None]
   "lispython's own diagnostics of source, document uri's text: its parse
-   error, an Error, alone; else one Warning per top-level form that failed
-   (CompiledBuffer failures, in source order; an error naming no buffer
+   error, an Error, alone; else one Warning per statement or top-level form
+   that failed (CompiledBuffer failures, in source order; an error naming no buffer
    position is placed at its form's head, error-diagnostic) and for a
    failed unit start (COMPILE-STAGE), Warnings since macro expansion depends on the runtime
    environment (imports must resolve); a module the compile cannot import

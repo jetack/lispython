@@ -775,9 +775,9 @@
    seeding) or the module tracking around the forms, never one form's
    compile; VIEW-STAGE is the unparse or the re-parse of the generated
    module, which no diagnostic names.  failures, in source order, are the
-   (form, exception) of each top-level form that failed to expand or
-   compile: the view holds every other form (compile-buffer), and
-   diagnostics report each.  epoch is the macro environment it compiled
+   (form, exception) of each statement that failed to compile, at any
+   depth, and of each top-level form that failed to expand: the view holds
+   everything else (compile-buffer), and diagnostics report each.  epoch is the macro environment it compiled
    under (macro_modules.epoch)."
   (def __init__ [self view :stage None :error None :epoch None :failures (,)]
     (= self.epoch epoch)
@@ -801,7 +801,7 @@
 ;; build-position-map records in PositionMap.placeholders.
 (= PLACEHOLDER-TARGET "lpy_placeholder_target")
 
-;; Placeholders stand in for a top-level form that failed (compile-buffer),
+;; Placeholders stand in for a statement that failed (compile-buffer),
 ;; so the names it plainly binds stay defined for the backend, in this
 ;; buffer and through its shadow in every module importing it: a half-typed
 ;; (def f [x] has no false "f is not defined" at its uses.  Only a name the
@@ -919,8 +919,8 @@
   (return (and (isinstance head str) (is-not (find-macro table head) None))))
 
 (def form-placeholders [form table]
-  "The statements standing in a view for form, a top-level form that
-   failed, given table, the macro table it compiled under: a declaration of
+  "The statements standing in a view for form, a statement (at any depth)
+   or top-level form that failed, given table, the macro table it compiled under: a declaration of
    each name it plainly binds (see above), or [] when it binds none
    knowable."
   (= decorated False)
@@ -1001,10 +1001,14 @@
    the backend gets and whose failures diagnostics report.  The parse is
    strict and runs in compile-errors for filename (the document's path), so
    a parse warning names that file; a parse error gives no view.  The forms
-   compile one at a time (compile-unit-forms): a form that fails is a
-   failure, and its placeholders (form-placeholders) stand in the view
-   where it would be, so one form being typed costs the rest of the buffer
-   neither its view nor its backend diagnostics.  Macros run under
+   compile one at a time (compile-unit-forms) under statement recovery
+   (recover): a statement whose compile fails, at any depth, is a failure,
+   and its placeholders (form-placeholders) stand in the view where it
+   would be, else a positionless `...` in a body; a top-level form whose
+   expansion fails, or a statement a macro made, fails as a whole top-level
+   form.  So one statement being typed (an auto-paired `()`) costs the rest
+   of its def, and of the buffer, neither its view nor its backend
+   diagnostics.  Macros run under
    fresh-modules with search-dirs (module-names' fourth item) searched
    before sys.path, so a relative require imports its package and a
    script's sibling module imports, and a module a require imported is
@@ -1028,12 +1032,35 @@
   (= body [])
   (= failures [])
   (= placeheld False)
+  ;; id -> each filler recover made, held so no id is reused.
+  (= fillers {})
+  (def recover [sexp error]
+    (nonlocal placeheld)
+    ;; A statement a macro made (its position lent by the call, or none) is
+    ;; code the user never wrote: it declines, so its failure goes to the
+    ;; statement around it, and at the top to compile-unit-forms, which
+    ;; reports the form as written.
+    (if (or (getattr sexp "lent_position" False) (not (getattr sexp "lineno" None)))
+        (raise error))
+    (.append failures (, sexp error))
+    ;; The table as it stands when the statement compiled.
+    (= placeholders (form-placeholders sexp (.get scope "__macro_namespace")))
+    (if placeholders
+        (do (= placeheld True)
+            (return placeholders)))
+    ;; A body Python cannot leave empty keeps a positionless `...`; the
+    ;; module's own top level drops it, so its text is that of the forms
+    ;; that compiled.
+    (= filler (_positionless (ast.Expr :value (ast.Constant :value Ellipsis))))
+    (= (sub fillers (id filler)) filler)
+    (return [filler]))
   (try
     (with [(fresh-modules search-dirs) as entered]
       (= macro-epoch entered)
-      (for [form statements error] in (compile-unit-forms forms scope)
+      (for [form statements error] in (compile-unit-forms forms scope :recover recover)
         (if (is error None)
-            (.extend body statements)
+            (.extend body [statement for statement in statements
+                           if (not-in (id statement) fillers)])
             (do (.append failures (, form error))
                 ;; The table as it stands after the form, before the next.
                 (= placeholders (form-placeholders
@@ -1068,7 +1095,7 @@
 (def compile-view [source :package "" :name "__main__" :search-dirs (,)]
   "The PythonView of source (compile-buffer), or None when it does not
    become Python: a parse error, a failing unit start, a nesting too deep to
-   unparse.  A form that fails is left out of it (compile-buffer)."
+   unparse.  A statement that fails is left out of it (compile-buffer)."
   (return (. (compile-buffer source :package package :name name :search-dirs search-dirs)
              view)))
 
@@ -1187,10 +1214,12 @@
   (return pure-seen))
 
 (def _cursor-failure [compiled line col]
-  "The exception of compiled's failed top-level form (CompiledBuffer
-   failures) holding the 1-based line, code-point col, or None when that
-   form compiled: a failure elsewhere costs the cursor nothing, its form
-   being left out of the view."
+  "The exception of compiled's failed statement or form (CompiledBuffer
+   failures) holding the 1-based line, code-point col, or None when none
+   did: the cursor's word then left the view with it, while a failure
+   elsewhere costs the cursor nothing, its statement being left out of the
+   view.  Failures never nest (a recovered statement fails nothing around
+   it), so at most one holds the cursor."
   (= position (, line col))
   (for [form error] in compiled.failures
     (if (and form.lineno

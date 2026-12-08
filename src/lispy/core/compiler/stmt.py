@@ -7,6 +7,7 @@ convention is stated in expr.py's module docstring). ``stmt_compile`` and
 """
 
 import ast
+import contextvars
 from collections import deque
 from functools import reduce
 from itertools import islice
@@ -1107,6 +1108,15 @@ def required_body_steps(sexp, body):
 # The end of an operand iterator in stmt_list_steps.
 _DONE = object()
 
+# The statement recovery of the compile running in this context, or None:
+# a callable ``recover(sexp, error)`` returning the statements that stand in
+# for ``sexp``, a statement whose compile raised ``error``, or raising to
+# decline (the error then fails the enclosing statement). Only the LSP's
+# form-by-form compile asks for one; core/macro.py sets it around every
+# compile, None by default, so a compile nested in one that recovers (a
+# require's import, a defmacro body) still stops at its first error.
+STATEMENT_RECOVERY = contextvars.ContextVar("lispy_statement_recovery", default=None)
+
 
 def stmt_list_steps(sexp_list):
     """The statements of ``sexp_list``, compiled in order; a form compiling to
@@ -1116,6 +1126,11 @@ def stmt_list_steps(sexp_list):
     from a worklist of operand iterators instead: a nest of them would
     otherwise copy each level's whole statement list into the level above,
     quadratic in the nesting.
+
+    Every body and statement list compiles here, so a statement that fails
+    is caught here, by the innermost list holding it: with no
+    STATEMENT_RECOVERY the error goes on up (every entry point but the
+    LSP's), else the recovery's statements take its place.
     """
     stmts = []
     pending = [iter(sexp_list)]
@@ -1127,7 +1142,18 @@ def stmt_list_steps(sexp_list):
         if do_form_p(sexp):
             pending.append(islice(sexp.list, 1, None))
             continue
-        stmt = yield stmt_steps(sexp)
+        try:
+            stmt = yield stmt_steps(sexp)
+        except Exception as error:
+            recover = STATEMENT_RECOVERY.get()
+            if recover is None:
+                raise
+            # The recovery compiles nothing of its own under recovery.
+            token = STATEMENT_RECOVERY.set(None)
+            try:
+                stmt = recover(sexp, error)
+            finally:
+                STATEMENT_RECOVERY.reset(token)
         if isinstance(stmt, list):
             stmts.extend(stmt)
         else:

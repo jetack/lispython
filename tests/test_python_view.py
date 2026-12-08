@@ -237,6 +237,7 @@ class TestFailures:
         "src",
         [
             "(= 1 2)\n(= y 3)",  # compile error
+            "(do ())\n(= y 3)",  # a body's stand-in never reaches the module
             "(defmacro boom [] (raise (ValueError)))\n(boom)\n(= y 3)",  # macro fails
         ],
     )
@@ -249,13 +250,83 @@ class TestFailures:
         assert form.lineno == src.count("\n")
         assert isinstance(error, Exception)
 
+    def test_a_failed_statement_keeps_the_rest_of_its_def(self):
+        # Defect: an auto-paired () typed in a def body fails the whole
+        # top-level def, which leaves the view, so every diagnostic in it
+        # (the backend's undefined_x) is lost.
+        src = "(def f []\n  ()\n  (return undefined-x))\n(def g [] 1)"
+        compiled = pv.compile_buffer(src)
+        assert "    return undefined_x" in compiled.view.text.split("\n")
+        assert [(form.lineno, form.col_offset) for form, _ in compiled.failures] == [
+            (2, 2)
+        ]
+
+    def test_each_failed_statement_of_one_form_is_reported(self):
+        # Defect: the first failure ends the top-level form, so a second
+        # refusal in it is reported only once the first is mended.
+        src = (
+            "(def f []\n"
+            "  (class C []\n"
+            "    (def m [self]\n"
+            "      ()\n"
+            "      (= y 1)))\n"
+            "  (print (.foo ()))\n"
+            "  (return C))"
+        )
+        compiled = pv.compile_buffer(src)
+        assert [form.lineno for form, _ in compiled.failures] == [4, 6]
+        assert all(
+            isinstance(error, pv.LispyCompileError) for _, error in compiled.failures
+        )
+        lines = compiled.view.text.split("\n")
+        assert "            y = 1" in lines and "    return C" in lines
+
+    def test_a_body_whose_statements_all_fail_still_gives_a_view(self):
+        # Defects: a body left empty by its failed statements is no Python,
+        # so the buffer loses its whole view; a failed (= x ...) in a body
+        # leaves x undefined at its later uses there.
+        src = "(def f []\n  ())\n(def g []\n  (= x ())\n  (return x))\n(= z 1)"
+        view = pv.compile_view(src)
+        assert view is not None
+        g = next(s for s in view.tree.body if getattr(s, "name", None) == "g")
+        [assigned] = [s for s in g.body if isinstance(s, pv.ast.Assign)]
+        assert assigned.targets[0].id == "x"
+        assert isinstance(g.body[-1], pv.ast.Return)
+
+    def test_a_defmacro_body_never_recovers(self):
+        # Defect: the LSP's recovery reaches the compile of a defmacro body,
+        # which then succeeds past the error and defines a macro that every
+        # real run refuses.
+        src = "(defmacro mac []\n  ()\n  (return 1))\n(= y (mac))"
+        compiled = pv.compile_buffer(src)
+        assert [form.lineno for form, _ in compiled.failures] == [1]
+
+    def test_a_required_modules_error_fails_the_require(self, tmp_path, monkeypatch):
+        # Defect: the LSP's recovery reaches the import a require runs, so a
+        # module with a refused statement imports in the editor (and its
+        # macros expand) where every real run fails it.
+        (tmp_path / "pvbadreq.lpy").write_text(
+            "(def helper []\n  ()\n  1)\n(defmacro two [] (return 2))\n"
+        )
+        monkeypatch.delitem(sys.modules, "pvbadreq", raising=False)
+        try:
+            compiled = pv.compile_buffer(
+                "(require pvbadreq)\n(= y 1)", search_dirs=(str(tmp_path),)
+            )
+        finally:
+            sys.modules.pop("pvbadreq", None)
+        [(form, error)] = compiled.failures
+        assert form.lineno == 1
+        assert isinstance(error, SyntaxError) and error.lineno == 2
+        assert compiled.view.text == "y = 1"
+
 
 FAILED_FORMS = """"Doc."
 (from __future__ [annotations])
 (def f [x ^int y :z 1 *a :k 2 **kw])
 (async-def af [p])
-(class C []
-  (def m [self]))
+(class C [(while)]
+  (def m [self] 1))
 (deco d (def h [a]))
 (def g[T] [])
 (def bad-params [:x 1 y])

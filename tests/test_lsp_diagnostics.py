@@ -2332,12 +2332,12 @@ def published_marks(
 
 
 # A buffer with failed forms: a def with no body (whose signature the
-# compiler accepts), a class whose method has none, a user macro's call that
+# compiler accepts), a class whose base is refused, a user macro's call that
 # expands to a failing def, and uses of each beside an undefined name.
 FAILED_FORMS_BUFFER = (
     "(def f [x])\n"
-    "(class C []\n"
-    "  (def m [self]))\n"
+    "(class C [(while)]\n"
+    "  (def m [self] 1))\n"
     "(defmacro mk [name] (return `(def ~name [] (while))))\n"
     "(mk q)\n"
     "(= c ^C (C 1))\n"
@@ -2359,8 +2359,21 @@ def test_a_failed_form_keeps_the_rest_of_the_buffers_backend_diagnostics(
     own, found = published_marks(
         run_on_loop, real_backends, backend_project, monkeypatch, FAILED_FORMS_BUFFER, 3
     )
-    assert own == [(0, "(def"), (2, "(def"), (4, "(mk")]
+    assert own == [(0, "(def"), (1, "(while"), (4, "(mk")]
     assert found == [(6, "q"), (6, "undefined-name"), (7, "2")]
+
+
+def test_a_failed_statement_keeps_its_defs_backend_diagnostics(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: an auto-paired () typed in a def body fails the whole def, so
+    # the backend's diagnostics on the rest of it are lost.
+    source = "(def f []\n  ()\n  (return undefined-name))\n"
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert [line for line, _ in own] == [1]
+    assert found == [(2, "undefined-name")]
 
 
 @pytest.mark.parametrize(

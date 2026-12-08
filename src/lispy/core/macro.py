@@ -8,6 +8,7 @@ from lispy.core.compiler.literal import (
     constant_compile,
     string_node_value,
 )
+from lispy.core.compiler.stmt import STATEMENT_RECOVERY
 from lispy.core.compiler.utils import compile_nesting_errors
 from lispy.core.errors import MACRO_CALL_POSITION, LispyCompileError
 from lispy.core.macro_table import MacroTable, find_entry, find_macro
@@ -246,17 +247,24 @@ def active_macro_kind(scope):
     return kind
 
 
-def macroexpand_then_compile(sexp_list, scope, include_meta=True, check_bindings=True):
+def macroexpand_then_compile(
+    sexp_list, scope, include_meta=True, check_bindings=True, recover=None
+):
     """Expand and compile each form in turn. With check_bindings, binding a
     name that is a macro in scope at that point is a compile error
     (check_binding); require turns it off for the import it generates and
-    runs at compile time."""
+    runs at compile time. recover is the compile's STATEMENT_RECOVERY
+    (compiler/stmt.py), set here on every compile, so a compile a recovering
+    one runs (a require's import through compile_unit, a defmacro body)
+    never recovers."""
     token = ACTIVE_MACROS.set(active_macro_kind(scope) if check_bindings else None)
+    recovery = STATEMENT_RECOVERY.set(recover)
     try:
         return stmt_list_compile(
             sexp_list_expand(sexp_list, scope, include_meta=include_meta)
         )
     finally:
+        STATEMENT_RECOVERY.reset(recovery)
         ACTIVE_MACROS.reset(token)
 
 
@@ -433,13 +441,22 @@ def compile_unit(forms, scope, *, start=UnitStart.MODULE, include_meta=True):
     return macroexpand_then_compile(forms, scope, include_meta=include_meta)
 
 
-def compile_unit_forms(forms, scope, *, start=UnitStart.MODULE, include_meta=True):
+def compile_unit_forms(
+    forms, scope, *, start=UnitStart.MODULE, include_meta=True, recover=None
+):
     """compile_unit, one top-level form at a time, going on past a form that
     fails: yields ``(form, statements, None)`` or ``(form, None, error)``
     for each of forms in order, error the exception its expansion or
     compile raised. For the LSP alone, which keeps a view of the rest of a
     buffer while one form is being typed; every other entry point stops at
     the first error (compile_unit).
+
+    recover, when given, is each form's STATEMENT_RECOVERY
+    (compiler/stmt.py): a statement whose compile fails, at any depth, is
+    handed to it and the form goes on compiling, so a refusal costs only
+    its innermost statement; only an error it declines fails the form.
+    Macro expansion is a pass over a whole top-level form with no statement
+    structure, so an expansion error always fails its form.
 
     The unit starts exactly as compile_unit's does (_begin_unit, over the
     whole list), and each form compiles in scope as it would in the whole
@@ -454,7 +471,7 @@ def compile_unit_forms(forms, scope, *, start=UnitStart.MODULE, include_meta=Tru
     for form in forms:
         try:
             statements = macroexpand_then_compile(
-                [form], scope, include_meta=include_meta
+                [form], scope, include_meta=include_meta, recover=recover
             )
         except Exception as error:
             yield form, None, error

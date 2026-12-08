@@ -192,6 +192,17 @@ def test_each_failed_form_has_its_own_diagnostic():
     assert found == [(0, "(while", warning), (3, "(def", warning)]
 
 
+def test_each_failed_statement_of_one_def_has_its_own_diagnostic():
+    # Defect: the first refusal fails the whole top-level def, so a second
+    # one in it is reported only once the first is mended.
+    source = "(def f []\n  ()\n  (= y 1)\n  (print ()))"
+    found = [
+        (d.range.start.line, d.range.start.character)
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [(1, 2), (3, 9)]
+
+
 def assert_placed_in_required_module(diagnostic, module, line, start, end):
     rng = diagnostic.range
     assert (rng.start.line, rng.start.character) == (0, 0)
