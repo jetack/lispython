@@ -55,11 +55,13 @@
                              source-lines
                              source-prefix
                              spelled-in suppression-comments view-at-cursor
-                             wrapper-forms])
+                             wrapper-forms directive-covers-p])
 (from lispy.lsp.backend [Backends COMPLETIONS-PER-WORD REQUEST-TIMEOUT document-path
                          own-place project-place project-root-of suppression-tool])
 ;; Read through the module, so WAIT-LIMIT and epoch are looked up at each use.
 (import lispy.lsp.macro-modules as macro-modules)
+;; Ruff's lint findings on a buffer's view.
+(import lispy.lsp.ruff-lint as ruff-lint)
 
 (= logger (logging.getLogger __name__))
 
@@ -963,8 +965,10 @@
   "The diagnostics of one change of a document: ls, the server to publish
    through; doc, a snapshot of the document (document-snapshot); recompile,
    whether its compile bypasses the view cache (a save); then, once
-   compiled (compiled), lispy, lispython's own diagnostics, and view, the
-   buffer's full PythonView or None; epoch, the macro environment its
+   compiled (compiled), lispy, lispython's own diagnostics, view, the
+   buffer's full PythonView or None, and ruff, Ruff's findings on that
+   view as the editor's diagnostics (ruff-diagnostics; None when there is
+   no view or the lint is off); epoch, the macro environment its
    compile ran under (CompiledBuffer.epoch), None until its compile
    returned, and for good when the compile raised or was given up on.
    superseded is set once a newer change or a close replaced the run
@@ -991,6 +995,7 @@
     (= self.superseded (asyncio.Event))
     (= self.lispy None)
     (= self.view None)
+    (= self.ruff None)
     (= self.arrived None)
     (= self.published 0)
     (= self.ignores None)))
@@ -1181,9 +1186,17 @@
   (= doc run.doc)
   (= run.lispy (compute-diagnostics doc.source doc.uri :compiled compiled :doc doc))
   (= run.view compiled.view)
+  ;; Ruff runs while the backend's diagnostics are awaited: a subprocess of
+  ;; about 10 ms that runs no user macro, so to-thread (a shared worker) is
+  ;; safe, unlike a compile (compile-or-give-up).
+  (= lint (ife (and (is-not run.view None) backends.ruff-diagnostics)
+               (asyncio.ensure-future (asyncio.to-thread ruff-diagnostics doc run.view))
+               None))
   (if (and (is-not run.view None)
            (.document-changed backends doc.uri doc.source run.view))
       (await (wait-backend-diagnostics run)))
+  (if (is-not lint None)
+      (= run.ruff (await lint)))
   (await (publish-run run))
   (if (not run.refresh)
       (await (refresh-outdated run.ls doc.uri compiled)))
@@ -1309,12 +1322,16 @@
    own, and the backend's only when the buffer made a view (a parse error
    wins: the backend's last set is for another text; a form that failed is
    only left out of the view, compile-buffer) and they
-   were published for that view's text (mapped-backend-diagnostics)."
+   were published for that view's text (mapped-backend-diagnostics), then
+   Ruff's (run.ruff) less those a backend diagnostic duplicates
+   (unduplicated-ruff)."
   (+= run.published 1)
   (= number run.published)
   (= diagnostics (list run.lispy))
   (if (is-not run.view None)
-      (.extend diagnostics (await (mapped-backend-diagnostics run))))
+      (do (= from-backend (await (mapped-backend-diagnostics run)))
+          (.extend diagnostics from-backend)
+          (.extend diagnostics (unduplicated-ruff (or run.ruff (list)) from-backend))))
   (if (and (_current-p run) (== run.published number))
       (.text-document-publish-diagnostics run.ls
         (lsp.PublishDiagnosticsParams :uri run.doc.uri :diagnostics diagnostics))))
@@ -3617,11 +3634,7 @@
   "Whether the editor's diagnostic is suppressed by a suppression comment
    on the .lpy line its range starts on (ignores, suppression-comments'):
    a bare one suppresses every rule, a listed one the rules it names."
-  (= line (+ diagnostic.range.start.line 1))
-  (if (not-in line ignores)
-      (return False))
-  (= rules (sub ignores line))
-  (return (or (is rules None) (in diagnostic.code rules))))
+  (return (directive-covers-p ignores (+ diagnostic.range.start.line 1) diagnostic.code)))
 
 (async-def mapped-backend-diagnostics [run]
   "The backend's diagnostics published for run's view, the full view of its
@@ -3651,6 +3664,50 @@
     (if (and (is-not mapped None) (not (suppressed-p mapped run.ignores)))
         (.append result mapped)))
   (return result))
+
+;; ---------------------------------------------------------------------------
+;; Diagnostics from Ruff
+;; ---------------------------------------------------------------------------
+
+(def ruff-diagnostic [doc lines finding]
+  "A ruff_lint Finding as the editor's diagnostic on doc (a snapshot, its
+   source split as lines): a warning from source ruff, its code linked to
+   the rule's page, its message in the buffer's spelling
+   (message-to-buffer), greyed when ruff's own server greys the rule."
+  (return (lsp.Diagnostic
+            :range (span-range doc finding.span lines)
+            :severity lsp.DiagnosticSeverity.Warning
+            :code finding.code
+            :code-description (ife finding.url (lsp.CodeDescription :href finding.url) None)
+            :source "ruff"
+            :message (message-to-buffer finding.message lines finding.span)
+            :tags (ife (in finding.code ruff-lint.UNNECESSARY-RULES)
+                       [lsp.DiagnosticTag.Unnecessary]
+                       None))))
+
+(def ruff-diagnostics [doc view]
+  "Ruff's findings on view, the full view of doc (a snapshot), as the
+   editor's diagnostics (ruff_lint.lint, linted as doc's document-path);
+   [] when the lint fails (logged).  Run in a thread: it waits on ruff."
+  (try
+    (= path (to-fs-path doc.uri))
+    (if (is-not path None)
+        (= path (document-path path (workspace-folders))))
+    (= lines (source-lines doc.source))
+    (return [(ruff-diagnostic doc lines finding)
+             for finding in (ruff-lint.lint view doc.source path)])
+    (except [Exception]
+      (.exception logger "lispython LSP: ruff lint failed for %s" doc.uri)
+      (return (list)))))
+
+(def unduplicated-ruff [found from-backend]
+  "found, Ruff's diagnostics, less each one that a diagnostic of
+   from-backend (the backend's, mapped) duplicates: on the same .lpy range,
+   with a code ruff_lint.RUFF-DUPLICATES names for its rule."
+  (return [diagnostic for diagnostic in found
+           if (not (any [(and (== other.range diagnostic.range)
+                              (ruff-lint.duplicate-p diagnostic.code other.code))
+                         for other in from-backend]))]))
 
 (def location-request [head offset make whole]
   "make-params of a definition or references request at the generated start

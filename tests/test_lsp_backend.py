@@ -3719,7 +3719,7 @@ def test_real_pyrefly_exits_when_the_lsp_is_killed(tmp_path, project):
     # LSP's own child.
     session = LspSession(tmp_path, "unused", project, launcher=REAL_LAUNCHER)
     # The pyrefly executable itself, whatever argv starts it with.
-    binary = os.path.realpath(backend._scripts_binary("pyrefly"))
+    binary = os.path.realpath(backend.scripts_binary("pyrefly"))
 
     async def scenario():
         pyreflies = []

@@ -209,10 +209,17 @@
 (def suppression-comments [source tool]
   "Line (1-based) -> what a suppression comment of tool on it ignores in
    source: the frozenset of the rules ; tool: ignore[ruleA, ruleB] names,
-   or None for a bare ; tool: ignore, every rule.  Comments are the
+   or None for a bare ; tool: ignore, every rule (comment-directives)."
+  (return (comment-directives source (_suppression-pattern tool))))
+
+(def comment-directives [source pattern]
+  "Line (1-based) -> what the comment matching pattern on it names in
+   source: the frozenset of the rules pattern's group 1 lists (split at
+   commas and whitespace), or None when group 1 took no part (a bare
+   directive, every rule).  The one reader of directive comments (the
+   backends' suppression-comments, ruff_lint.lpy's noqa).  Comments are the
    reader's own (tokenize's comment tokens), so a ; in a string is none; a
    source the lexer cannot read keeps those before the failure."
-  (= pattern (_suppression-pattern tool))
   (try
     (= tokens (tokenize source :comments True))
     (except [Exception]
@@ -228,8 +235,16 @@
     (= (sub found (sub position "lineno"))
        (ife (is rules None)
             None
-            (frozenset (filter None (map str.strip (.split rules ",")))))))
+            (frozenset (filter None (re.split "[\\s,]+" rules))))))
   (return found))
+
+(def directive-covers-p [directives line code]
+  "Whether directives (comment-directives') name rule code on line: a bare
+   directive names every rule."
+  (if (not-in line directives)
+      (return False))
+  (= rules (sub directives line))
+  (return (or (is rules None) (in code rules))))
 
 ;; Every word read back from the source (the partial word at the cursor, a
 ;; word spelling a Python name) is the reader's (completion-word-span,
