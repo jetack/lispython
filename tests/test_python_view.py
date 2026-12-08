@@ -661,9 +661,30 @@ class TestFailures:
         src = self.RAISING_MACRO + statement + "\n(= y 2)"
         compiled = pv.compile_buffer(src)
         [(form, error)] = compiled.failures
-        assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 1)")
-        assert isinstance(error, ValueError) and str(error) == "boom"
+        # The failure is the statement, which left the view; its error is
+        # the macro's, at the call.
+        assert (form.lineno, form.col_offset) == (2, 0)
+        assert error.msg == "boom" and isinstance(error.__cause__, ValueError)
+        assert (error.lineno, error.offset - 1) == locate(src, "(bad-mac 1)")
         assert compiled.view.text.endswith("y = 2")
+
+    @pytest.mark.parametrize(
+        "statement",
+        ["(= (bad-mac 1) (len gri|d))", "(match grid (case (bad-mac 1) (len gri|d)))"],
+    )
+    def test_a_cursor_in_a_statement_a_failed_call_took_out_is_in_its_failure(
+        self, statement
+    ):
+        # Defect: the failure is recorded at the call alone while the whole
+        # statement left the view, so a cursor elsewhere in it is in no
+        # failure: the cursor view neither falls back nor unwraps.
+        [src, line, col] = at_bar(
+            self.RAISING_MACRO + "(def k [grid] " + statement + ")"
+        )
+        compiled = pv.compile_buffer(src)
+        [form, error] = pv._cursor_failure(compiled, line, col)
+        assert (form.lineno, form.col_offset) == locate(src, statement[:2])
+        assert error.msg == "boom"
 
     def test_a_raising_macro_call_never_recovers_outside_the_lsp(self):
         # Defect: the stand-in for a failed call reaches a real compile,

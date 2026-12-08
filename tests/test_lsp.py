@@ -194,6 +194,22 @@ def test_lispython_diagnostics_underline_the_form_head(source, line, underlined)
     assert not re.search(r"(\(|, )line \d+\)$", diagnostic.message)
 
 
+def test_a_failed_macro_call_in_a_checked_slot_is_reported_at_the_call():
+    # Defect: the statement the failed call took out is reported at its own
+    # head, or with the shape error the call's stand-in met there.
+    source = (
+        '(defmacro bad [] (raise (ValueError "boom")))\n'
+        "(def k [grid] (match grid (case (bad) (len grid))))\n"
+    )
+    [diagnostic] = server.compute_diagnostics(source, URI)
+    start, end = diagnostic.range.start, diagnostic.range.end
+    assert diagnostic.message == "Compile warning: boom"
+    assert (start.line, source.split("\n")[1][start.character : end.character]) == (
+        1,
+        "(bad",
+    )
+
+
 def test_each_failed_form_has_its_own_diagnostic():
     # Defect: the compile stops at the first failed form, so a later one
     # is reported only once the first is fixed, or a later form's failure

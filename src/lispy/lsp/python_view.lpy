@@ -1118,32 +1118,45 @@
   (.append failures (, form error)))
 
 (def _failure-at [form error]
-  "(node, exception) the failure of form with error is reported as: a
-   refusal raised at a failed macro call's stand-in (a FailedMacroCall in
-   a slot whose shape is checked, a def's name, a pattern, a parameter, an
-   import name: LispyCompileError.failed_call) is that call's own error, at
-   the call, as lpy reports it (the expansion raises before any compile);
-   so is a failed call's error raised where no value stands in (a target,
-   a call's head), found in form; any other is error, at form."
+  "(form, exception) the failure of form with error is recorded as: form
+   is always what left the view, so the cursor and the Ruff use rules see
+   its whole span.  A refusal raised at a failed macro call's stand-in (a
+   FailedMacroCall in a slot whose shape is checked, a def's name, a
+   pattern, a parameter, an import name: LispyCompileError.failed_call)
+   is reported as that call's own error at the call, as lpy reports it
+   (the expansion raises before any compile); so is a failed call's error
+   raised where no value stands in (a target, a call's head), found in
+   form; any other is error as it is."
   (= call (getattr error "failed_call" None))
-  (if (is-not call None)
-      (return (, call call.error)))
-  (if (isinstance error LispyCompileError)
-      (return (, form error)))
-  ;; Only a failed call raises an error of another type here, rarely, so
-  ;; one walk of the failed form finds it.
-  (= seen (set))
-  (= pending [form])
-  (while pending
-    (= node (.pop pending))
-    (if (in (id node) seen)
-        (continue))
-    (.add seen (id node))
-    (cond (and (isinstance node FailedMacroCall) (is node.error error))
-          (return (, node error))
-          (isinstance node Expression) (.extend pending node.list)
-          (isinstance node Wrapper) (.extend pending (wrapper-forms node))))
-  (return (, form error)))
+  (when (and (is call None) (not (isinstance error LispyCompileError)))
+    ;; Only a failed call raises an error of another type here, rarely, so
+    ;; one walk of the failed form finds it.
+    (= seen (set))
+    (= pending [form])
+    (while pending
+      (= node (.pop pending))
+      (if (in (id node) seen)
+          (continue))
+      (.add seen (id node))
+      (cond (and (isinstance node FailedMacroCall) (is node.error error))
+            (do (= call node) (break))
+            (isinstance node Expression) (.extend pending node.list)
+            (isinstance node Wrapper) (.extend pending (wrapper-forms node)))))
+  (if (or (is call None) (is call form))
+      (return (, form (ife (is call None) error call.error))))
+  (return (, form (_error-at-call call))))
+
+(def _error-at-call [call]
+  "call's own error (a FailedMacroCall's) placed at call: a
+   LispyCompileError as it is (the expansion placed a positionless one at
+   the call), any other as a LispyCompileError saying its str at the call,
+   caused by it, so error-diagnostic underlines the call inside the failed
+   statement."
+  (if (isinstance call.error LispyCompileError)
+      (return call.error))
+  (= placed (LispyCompileError (str call.error) call))
+  (= placed.__cause__ call.error)
+  (return placed))
 
 (def _span-inside-p [inner outer]
   "Whether span inner lies inside span outer and is not it."
@@ -1310,8 +1323,8 @@
               (& (sub (_scope-effects sexp) 0) _SCOPE-EFFECT-HEADS))
           (do (= (sub declined (id error)) error)
               (raise error))))
-    (= [at reported] (_failure-at sexp error))
-    (_record-failure failures at reported)
+    (= [failed reported] (_failure-at sexp error))
+    (_record-failure failures failed reported)
     ;; A refused value stands as the Any value, so the statement around it
     ;; keeps its body, returns, yields and bindings.
     (if (== kind RECOVER-EXPRESSION)
