@@ -785,9 +785,19 @@ def macro_documents(fake_served, monkeypatch):
 BOOM = '(defmacro twice [x] (raise (ValueError "diag-boom")))\n'
 
 
+def drained():
+    return not server._COMPILING and not server._DIAGNOSTIC_TASKS
+
+
 async def opened(editor, mac, mod):
+    """Open both documents and return mod's uri once the server has settled."""
     mod_uri, mac_uri = editor.open(mod), editor.open(mac)
     await until(lambda: mod_uri in editor.published and mac_uri in editor.published)
+    # The open's two runs may still refresh each other (an epoch move between
+    # their compiles, e.g. a file another test tracked changing): compiled
+    # before the scenario's edit but published after it. Start only once the
+    # server has settled.
+    await until(drained)
     assert editor.published[mod_uri][-1] == []
     return mod_uri
 
@@ -838,9 +848,6 @@ def test_a_macro_rewriting_what_it_imports_refreshes_a_bounded_number_of_times(
     other = mod.parent / "other.lpy"
     other.write_text(mod.read_text())
 
-    def drained():
-        return not server._COMPILING and not server._DIAGNOSTIC_TASKS
-
     async def scenario():
         uris = [editor.open(mod), editor.open(other)]
         await until(lambda: all(uri in editor.published for uri in uris))
@@ -884,7 +891,7 @@ def test_a_document_closed_during_a_refresh_is_left_closed(
         editor.close(mod)
         count = len(editor.published[mod_uri])
         go.set()
-        await until(lambda: not server._COMPILING and not server._DIAGNOSTIC_TASKS)
+        await until(drained)
         assert len(editor.published[mod_uri]) == count
         assert editor.published[mod_uri][-1] == []
         assert mod_uri not in server.DIAGNOSTIC_RUNS
@@ -1742,10 +1749,6 @@ def test_a_compile_that_raises_never_stops_the_next(scripted, monkeypatch):
     run_bounded(scenario())
     [[diagnostic]] = editor.published
     assert diagnostic.message.startswith("Parse error:")
-
-
-def drained():
-    return not server._COMPILING and not server._DIAGNOSTIC_TASKS
 
 
 def test_a_compile_that_never_returns_stops_holding_up_its_document(
