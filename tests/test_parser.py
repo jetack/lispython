@@ -10,7 +10,7 @@ from lispy.core.compiler import features
 from lispy.core.errors import LispyCompileError, compile_errors
 from lispy.core.macro import compile_unit
 from lispy.core.nodes import FStrExpr, Paren, Symbol, atom_text
-from lispy.core.parser import parse, tokenize
+from lispy.core.parser import blank_top_level_form, parse, tokenize
 from tests.utils import stmt_to_dump
 
 T_STRINGS = (
@@ -1512,3 +1512,25 @@ class TestNumberLexingCost:
     def test_digit_tokens_keep_their_kind(self, src, kind):
         [[text, token_kind, *_]] = tokenize(src)
         assert (token_kind, text) == (kind, src)
+
+
+class TestBlankTopLevelForm:
+    @pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"])
+    def test_the_form_holding_the_line_is_blanked_in_place(self, sep):
+        # Defects: lines split by \n alone (a lone CR is a line break to the
+        # reader), so the region is the wrong lines; a blanked line break or
+        # tab moves every later position; the region starts at the error's
+        # own indented line, or stops at an indented line or a comment.
+        lines = ["(a)", "(def f []", "\t(print (", "; note", "  )", "(b)", ""]
+        src = sep.join(lines)
+        [text, first, last] = blank_top_level_form(src, 3)
+        assert (first, last) == (2, 5)
+        assert len(text) == len(src)
+        assert text.split(sep) == ["(a)", " " * 9, " " * 9, " " * 6, " " * 3, "(b)", ""]
+
+    def test_a_broken_last_form_runs_to_the_end(self):
+        assert blank_top_level_form("(a)\n(b\n  c", 3) == ("(a)\n  \n   ", 2, 3)
+
+    def test_blank_text_is_never_blanked_again(self):
+        # Defect: a round that blanks nothing new is taken for progress.
+        assert blank_top_level_form("   \n(b)", 1) is None

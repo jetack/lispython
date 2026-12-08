@@ -2378,6 +2378,50 @@ def test_a_failed_statement_keeps_its_defs_backend_diagnostics(
     assert found == [(2, "undefined-name")]
 
 
+def test_a_raising_macro_call_keeps_its_defs_backend_diagnostics(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: a macro call whose expansion raises fails its whole def, so
+    # the backend's diagnostics on the rest of it are lost.
+    source = (
+        "(defmacro bad-mac [x] (raise (ValueError x)))\n"
+        "(def f []\n  (bad-mac 1)\n  (return undefined-name))\n"
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert own == [(2, "(bad-mac")]
+    assert found == [(3, "undefined-name")]
+
+
+@pytest.mark.parametrize(
+    ["broken", "mark"],
+    [
+        ("(def f []\n  (print (\n  (return 1))\n", (2, "(print")),
+        ("(def f []\n  (return 1)))\n", (2, ")")),
+        ('(def f []\n  (print "abc)\n', (2, '"')),
+    ],
+    ids=["unclosed paren", "extra paren", "unclosed string"],
+)
+def test_a_parse_error_keeps_the_rest_of_the_buffers_backend_diagnostics(
+    run_on_loop, real_backends, backend_project, monkeypatch, broken, mark
+):
+    # Defect: a parse error publishes only itself, so the backend's
+    # diagnostics on the forms around the broken one are lost; or they land
+    # off their word once the broken form is blanked.
+    source = (
+        "(print undefined-a)\n"
+        + broken
+        + '(def g []\n  (print "s")\n  (return undefined-b))\n'
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 2
+    )
+    assert own == [mark]
+    later = broken.count("\n") + 3
+    assert found == [(0, "undefined-a"), (later, "undefined-b")]
+
+
 def test_a_failed_return_or_yield_keeps_what_its_function_returns(
     run_on_loop, real_backends, backend_project, monkeypatch
 ):

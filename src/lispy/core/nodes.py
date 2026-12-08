@@ -35,7 +35,7 @@ def atom_text(node):
             parts.append(str(node))
         elif isinstance(node, Literal):
             parts.append(node._source(0))
-        elif isinstance(node, (Expression, FStrExpr)):
+        elif isinstance(node, (Expression, FStrExpr, FailedMacroCall)):
             return None
         elif getattr(type(node), "source_prefix", None) is not None:
             parts.append(node.source_prefix)
@@ -1064,6 +1064,30 @@ class GluedHead(Node):
         # The params start where the head's text ends.
         head = yield _source_of(self.head, indent)
         return head + (yield _source_of(self.params, indent + len(head)))
+
+
+class FailedMacroCall(Node):
+    """A macro call whose expansion raised ``error``, standing in its place
+    under a compile recovery (COMPILE_RECOVERY, compiler/utils.py): only the
+    LSP's form-by-form compile makes one (``_expand_1`` in core/macro.py), so
+    the call alone leaves the view. Compiling it raises ``error``, which the
+    recovery around it takes (a value stands as Any, a statement fails).
+
+    It has the call's position, lent flag included, and keeps ``call``, the
+    form as it was called; it is no form (atom_text is None) and renders as
+    that call.
+    """
+
+    def __init__(self, call, error):
+        super().__init__(**call.position_info, lent_position=call.lent_position)
+        self.call = call
+        self.error = error
+
+    def __repr__(self):
+        return "FailedMacroCall(" + repr(self.call) + ")"
+
+    def _source(self, indent):
+        return (yield _source_of(self.call, indent))
 
 
 class Literal(Node):

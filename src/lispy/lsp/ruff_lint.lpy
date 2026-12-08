@@ -12,10 +12,12 @@
 (import subprocess)
 
 (from lispy.core.compiler.literal [name-spellings python-name-p])
-(from lispy.core.nodes [Expression GluedHead MetaIndicator Paren Wrapper atom-text])
+(from lispy.core.nodes [Expression FailedMacroCall GluedHead MetaIndicator Paren Wrapper
+                         atom-text])
 (from lispy.core.parser [split-lines])
 (from lispy.lsp.backend [scripts-binary])
-(from lispy.lsp.python-view [comment-directives directive-covers-p lpy-diagnostic-range
+(from lispy.lsp.python-view [BlankedRegion comment-directives directive-covers-p
+                             lpy-diagnostic-range
                              name-key py-name wrapper-forms])
 
 (= logger (logging.getLogger __name__))
@@ -44,7 +46,8 @@
 
 (def _macro-call-p [form macros]
   "Whether form holds a ( form, at any depth, whose head is a macro of
-   macros (a PythonView's macros, name-key -> spelling)."
+   macros (a PythonView's macros, name-key -> spelling), or a
+   FailedMacroCall, the call of a macro whose expansion raised."
   (= pending [form])
   (= seen (set))
   (while pending
@@ -52,7 +55,9 @@
     (if (in (id node) seen)
         (continue))
     (.add seen (id node))
-    (cond (isinstance node Expression)
+    (cond (isinstance node FailedMacroCall)
+          (return True)
+          (isinstance node Expression)
           (do (if (and (isinstance node Paren) (> (len node) 0))
                   (do (= head (atom-text (sub node 0)))
                       (if (and (isinstance head str) (in (name-key head) macros))
@@ -69,17 +74,20 @@
 ;; ok_p bind one name that name-key keeps apart.  A failed form holding a
 ;; macro call stands for its expansion, which may use a name none of its
 ;; operands spell (a macro that raised left the call as written), and a
-;; failure with no form names nothing to read: either may use any name, so
+;; failure with no form, or a parse error's blanked text (BlankedRegion),
+;; names nothing to read: each may use any name, so
 ;; the use rules drop file-wide then (EVERY-NAME).  A macro is a call only
 ;; at a ( head (_macro-call-p), so a plain name a macro shares is no call.
 (def failed-names [failures view]
   "The Python names the failed nodes of failures (CompiledBuffer failures)
    may use, compiled into view: every name a symbol in them spells, each
    part of a dotted one (os.path uses os); EVERY-NAME when one of them is
-   missing or holds a call of one of view's macros."
+   missing, is a parse error's BlankedRegion or holds a call of one of
+   view's macros."
   (= forms [form for [form _] in failures])
   (for form in forms
-    (if (or (is form None) (_macro-call-p form view.macros))
+    (if (or (is form None) (isinstance form BlankedRegion)
+            (_macro-call-p form view.macros))
         (return EVERY-NAME)))
   (return (frozenset (name-spellings forms))))
 

@@ -41,11 +41,12 @@
 (from lispy.core.compiler.stmt [import-bindings])
 (from lispy.core.compiler.utils [RECOVER-EXPRESSION])
 (from lispy.core.errors [LispyCompileError compile-errors])
-(from lispy.core.nodes [Annotation Bracket DoubleStarred Expression GluedHead Keyword
-                         MetaIndicator Paren Starred Symbol Wrapper atom-text
-                         wrapper-form-keys])
-(from lispy.core.parser [caret-symbol-p completion-word-span drop-states parse
-                          source-offset split-lines tokenize word-parts])
+(from lispy.core.nodes [Annotation Bracket DoubleStarred Expression FailedMacroCall
+                         GluedHead Keyword MetaIndicator Paren Starred Symbol Wrapper
+                         atom-text wrapper-form-keys])
+(from lispy.core.parser [blank-top-level-form caret-symbol-p completion-word-span
+                          drop-states parse source-offset split-lines tokenize
+                          word-parts])
 (from lispy.core.parser [caret-forms as caret-forms-of caret-tokens as caret-tokens-of])
 (from lispy.core.macro [compile-unit-forms])
 (from lispy.core.macro-table [MacroTable find-macro])
@@ -779,8 +780,9 @@
    once (_reported-failures), nested only inside one at a macro call's lent
    span (_record-failure), are the
    (form, exception) of each value or statement that failed to compile, at
-   any depth, and of each top-level form that failed as a whole: the view
-   holds everything else (compile-buffer), and diagnostics report each.
+   any depth, of each top-level form that failed as a whole, and of each
+   parse error, its form the BlankedRegion of the lines blanked for it: the
+   view holds everything else (compile-buffer), and diagnostics report each.
    epoch is the macro environment it compiled under (macro_modules.epoch)."
   (def __init__ [self view :stage None :error None :epoch None :failures (,)]
     (= self.epoch epoch)
@@ -1142,12 +1144,97 @@
                                 :simple 1)))
   (return (+ (sub body [: None index]) [imported declared] (sub body [: index None]))))
 
+(class BlankedRegion []
+  "The failed form of a parse error (CompiledBuffer failures): the lines
+   first through last that compile-buffer blanked for it, which hold no
+   code in the view, spanning each of their positions."
+  (def __init__ [self first last]
+    (= self.lineno first)
+    (= self.col-offset 0)
+    (= self.end-lineno (+ last 1))
+    (= self.end-col-offset 0)))
+
+(def _parse-in [text source filename]
+  "The forms of text, a parse of source with lines blanked, parsed as
+   compile-buffer parses source (compile-errors for filename over source)."
+  (with [(compile-errors filename source)]
+    (return (parse text))))
+
+;; The parses _parse-past-errors may spend past a buffer's first: each reads
+;; the whole buffer, so a fixed number keeps a buffer of many broken forms
+;; (or a line per form, where each round blanks one line) linear in its
+;; size.  Past it the buffer makes no view, as a parse error did.
+(= MAX-RECOVERY-PARSES 64)
+
+(def _parse-error-p [error]
+  (return (and (isinstance error SyntaxError) (is-not error.lineno None))))
+
+(def _blanked-for [text source filename error budget]
+  "(blanked text, first line, last line, error) for error, the parse error
+   of text (source with lines blanked): its top-level form blanked
+   (blank-top-level-form), or None when there is nothing more to blank or
+   budget (a one-item list, the parses left) ran out.  An error may lie
+   past the real break (an unclosed string runs on to the next quote, so a
+   later form's string is what fails), so the text before that form is
+   parsed alone first: when it fails before it, its error is the earlier
+   one and is blanked instead, in turn.  Each such error lies on an earlier
+   line, so the descent ends."
+  (while True
+    (if (not (_parse-error-p error))
+        (return None))
+    (= blanked (blank-top-level-form text error.lineno))
+    (if (is blanked None)
+        (return None))
+    (= [new first last] blanked)
+    (= prefix (sub text [: ((source-offset text) first 0)]))
+    (if (not (.strip prefix))
+        (return (, new first last error)))
+    (if (<= (sub budget 0) 0)
+        (return None))
+    (-= (sub budget 0) 1)
+    (try
+      (_parse-in prefix source filename)
+      (return (, new first last error))
+      (except [Exception as e]
+        (if (or (not (_parse-error-p e)) (>= e.lineno first))
+            (return (, new first last error)))
+        (= error e)))))
+
+(def _parse-past-errors [source filename error]
+  "(forms, failures) of source, whose parse raised error: each broken
+   top-level form blanked in turn (_blanked-for) and the rest parsed again,
+   every position unchanged, until it parses; failures holds a (BlankedRegion,
+   parse error) per blanked form.  None when a round blanks nothing more,
+   MAX-RECOVERY-PARSES ran out or nothing but blanked text is left (no
+   form), the buffer then making no view.  Each round blanks more text, so
+   the rounds are bounded by its lines and the parses by the budget."
+  (= text source)
+  (= failures [])
+  (= budget [MAX-RECOVERY-PARSES])
+  (while True
+    (= found (_blanked-for text source filename error budget))
+    (if (or (is found None) (<= (sub budget 0) 0))
+        (return None))
+    (-= (sub budget 0) 1)
+    (= [text first last blanked-error] found)
+    (.append failures (, (BlankedRegion first last) blanked-error))
+    (try
+      (= forms (_parse-in text source filename))
+      (except [Exception as e]
+        (= error e))
+      (else
+        (return (ife forms (, forms failures) None))))))
+
 (def compile-buffer [source :package "" :name "__main__" :search-dirs (,)
                      :filename None]
   "The CompiledBuffer of source: the one compile of a buffer, whose view
    the backend gets and whose failures diagnostics report.  The parse is
    strict and runs in compile-errors for filename (the document's path), so
-   a parse warning names that file; a parse error gives no view.  The forms
+   a parse warning names that file; a parse error blanks its top-level form
+   and the rest is parsed again, every position unchanged
+   (_parse-past-errors), each such error a failure at a BlankedRegion, and
+   gives no view only when nothing is left to blank or no form is left
+   (PARSE-STAGE).  The forms
    compile one at a time (compile-unit-forms) under compile recovery
    (recover, COMPILE_RECOVERY in compiler/utils.py): a refused value, at
    any depth, is a failure and stands as the Any value, so its statement
@@ -1156,7 +1243,9 @@
    value fillers (_value-fillers) stand in the view where it would be, else
    a positionless `...` in a body.  A node a macro made is recorded at the
    call whose position it was lent; one with no position fails what holds
-   it, and a top-level form whose expansion fails fails whole.  So one form
+   it.  A macro call whose expansion raises stands as a FailedMacroCall,
+   failing as a refused value or a failed statement does, while a failed
+   defmacro or require fails its top-level form whole.  So one form
    being typed (an auto-paired `()`) costs the rest of its statement, def
    and buffer neither its view nor its backend diagnostics.  Macros run under
    fresh-modules with search-dirs (module-names' fourth item) searched
@@ -1172,12 +1261,16 @@
             "__name__" name
             "__package__" package
             "__macro_namespace" (MacroTable)})
+  (= parse-failures [])
   (try
-    (with [(compile-errors filename source)]
-      (= forms (parse source)))
+    (= forms (_parse-in source source filename))
     (except [Exception as e]
-      ;; No macro ran, so any epoch holds it.
-      (return (CompiledBuffer None :stage PARSE-STAGE :error e :epoch (current-epoch)))))
+      (= recovered (_parse-past-errors source filename e))
+      (if (is recovered None)
+          ;; No macro ran, so any epoch holds it.
+          (return (CompiledBuffer None :stage PARSE-STAGE :error e
+                                  :epoch (current-epoch))))
+      (= [forms parse-failures] recovered)))
   (= macro-epoch None)
   (= body [])
   (= failures [])
@@ -1249,7 +1342,10 @@
                 (.extend body placeholders)))))
     (except [Exception as e]
       (return (CompiledBuffer None :stage COMPILE-STAGE :error e :epoch macro-epoch
-                              :failures failures))))
+                              :failures (+ parse-failures failures)))))
+  ;; Kept apart until here: no compile failure lies in a blanked region,
+  ;; and one whose span holds it must not drop it (_record-failure).
+  (= failures (+ parse-failures failures))
   (if placeheld
       (= body (_with-any-import body)))
   (try
@@ -1400,8 +1496,9 @@
 
 (def _holds-own-node-p [form position]
   "Whether form, or a form in it, is a node at its own span (never a lent
-   one, Node.lent_position) holding position.  One iterative walk (a macro may
-   share a node, so each is walked once)."
+   one, Node.lent_position) holding position, the call a FailedMacroCall
+   stands for included, since none of that call is in the view.  One
+   iterative walk (a macro may share a node, so each is walked once)."
   (= seen (set))
   (= pending [form])
   (while pending
@@ -1412,13 +1509,15 @@
     (if (and (not (getattr node "lent_position" False)) (_span-holds-p node position))
         (return True))
     (cond (isinstance node Expression) (.extend pending node.list)
-          (isinstance node Wrapper) (.extend pending (wrapper-forms node))))
+          (isinstance node Wrapper) (.extend pending (wrapper-forms node))
+          (isinstance node FailedMacroCall) (.append pending node.call)))
   (return False))
 
 (def _cursor-failure [compiled line col]
-  "The exception of compiled's failed expression, statement or form
+  "The (form, exception) of compiled's failed expression, statement or form
    (CompiledBuffer failures) whose node left the view with the cursor's
-   word, at the 1-based line, code-point col, or None when none did: a
+   word, at the 1-based line, code-point col, or None when none did (a
+   parse error's BlankedRegion holds every position of its lines): a
    failure elsewhere costs the cursor nothing, its node being left out of
    the view.  A failure at its own span holds the cursor when that span
    does, since of two failures at their own spans the outer one is kept
@@ -1427,11 +1526,12 @@
    at the cursor: the call's other operands stay in the view, and a failure
    of one of them is recorded beside it."
   (= position (, line col))
-  (for [form error] in compiled.failures
+  (for failure in compiled.failures
+    (= form (sub failure 0))
     (if (and (_span-holds-p form position)
              (or (not (getattr form "lent_position" False))
                  (_holds-own-node-p form position)))
-        (return error)))
+        (return failure)))
   (return None))
 
 (def _refused-open-form [error stack]
@@ -1728,7 +1828,12 @@
             (if (and (is-not view None) (is failure None))
                 (break))
             (= view None)
-            (= refused (_refused-open-form failure stack))
+            ;; A parse error at the cursor is no refused form: unwrapping
+            ;; never mends it.
+            (= refused (ife (or (is failure None)
+                                (isinstance (sub failure 0) BlankedRegion))
+                            None
+                            (_refused-open-form (sub failure 1) stack)))
             (if (or (is refused None)
                     (not (<= 0 (sub refused 4) (- sentinel-start 1))))
                 (return (, None macro-epoch)))

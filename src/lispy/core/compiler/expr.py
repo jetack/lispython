@@ -25,7 +25,7 @@ from lispy.core.compiler.features import require
 from lispy.core.compiler.literal import *
 from lispy.core.compiler.utils import *
 from lispy.core.errors import LispyCompileError
-from lispy.core.nodes import FStrExpr, String, atom_text
+from lispy.core.nodes import FailedMacroCall, FStrExpr, String, atom_text
 from lispy.core.utils import *
 
 
@@ -945,7 +945,14 @@ def expr_steps(sexp, ctx=ast.Load, recoverable=True):
 def _recovering_steps(sexp):
     try:
         return (yield _form_steps(sexp, ast.Load))
-    except LispyCompileError as error:
+    except Exception as error:
+        # A failed macro call's own error is a refusal of the call whatever
+        # its type (a macro's ValueError); any other error that is no
+        # LispyCompileError goes on to the statement.
+        if not isinstance(error, LispyCompileError) and not (
+            isinstance(sexp, FailedMacroCall) and error is sexp.error
+        ):
+            raise
         return recovered(sexp, error, RECOVER_EXPRESSION)
 
 
@@ -953,6 +960,9 @@ def _form_steps(sexp, ctx):
     # An annotation compiles as its value, loaded; a chain of them in a loop.
     while isinstance(sexp, Annotation):
         [sexp, ctx] = [sexp.value, ast.Load]
+    if isinstance(sexp, FailedMacroCall):
+        # Only the LSP's recovering compile makes one (core/macro.py).
+        raise sexp.error
     if isinstance(sexp, GluedHead):
         raise sexp.misuse_error()
     if isinstance(sexp, FStrExpr):

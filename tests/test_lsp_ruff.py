@@ -283,6 +283,13 @@ def test_a_failed_macro_call_hides_every_use_finding(tmp_path, monkeypatch):
     assert unused_imports(tmp_path, monkeypatch, source) == []
 
 
+def test_a_form_a_parse_error_broke_hides_every_use_finding(tmp_path, monkeypatch):
+    # Defect: the blanked text of a broken form holds no `os`, so the
+    # unused-import finding stays, though the form uses it.
+    source = "(import os)\n(def f []\n  (print (os.getcwd)\n(= y 1)\n"
+    assert unused_imports(tmp_path, monkeypatch, source) == []
+
+
 def test_a_ruff_config_edit_republishes_the_open_documents(tmp_path, monkeypatch):
     # Defects: the ruff config files are not watched (or only for create
     # and delete), so an edit of one leaves every open document's findings

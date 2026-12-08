@@ -272,6 +272,56 @@ def split_lines(src, keepends=False):
     return [src[i:j] for i, j in zip(line_starts, line_starts[1:])]
 
 
+# What no top-level form or atom starts with at column 0 (a line of
+# whitespace, a comment, a closer, an empty line), and what a line opening
+# a form there starts with: blank_top_level_form reads both.
+_NO_FORM_START = " \t\f\r\n;)]}"
+_FORM_OPENING = "([{'`"
+_UNBLANKED_RE = re.compile("[^ \r\n]")
+_BLANKABLE_RE = re.compile("[^\r\n]")
+
+
+def blank_top_level_form(src, lineno):
+    """``(text, first, last)``: src with the top-level form holding its line
+    ``lineno`` (1-based, as an error places it) blanked, every character but
+    a line break replaced by a space so every other position stays where it
+    was, and the 1-based first and last lines blanked; None when that text
+    is blank already or lineno is no line.
+
+    The form is read by indentation alone, with no tokenizing (as parinfer
+    and clj-kondo recover a broken buffer): it starts on the last line at or
+    before lineno whose first character starts a form or an atom (never
+    whitespace, ``;`` or a closer), else on the first line, and it runs to
+    just before the first line after lineno whose first character opens a
+    form (``( [ {`` or a quote mark), else to the end of src. A line inside
+    a multi-line string, or of a form written at column 0, that starts with
+    such a character misleads it. One pass over the lines it reads."""
+    line_starts = _line_starts(src)
+    count = len(line_starts) - 1
+    if lineno < 1:
+        return None
+    lineno = min(lineno, count)
+
+    def first_char(line):
+        start = line_starts[line - 1]
+        # The empty last line has none; "" is in every str, so it is " ".
+        return src[start] if start < len(src) else " "
+
+    # With no line at or before lineno starting a form, from the top.
+    first = lineno
+    while first > 1 and first_char(first) in _NO_FORM_START:
+        first -= 1
+    end = lineno + 1
+    while end <= count and first_char(end) not in _FORM_OPENING:
+        end += 1
+    [start, stop] = [line_starts[first - 1], min(line_starts[end - 1], len(src))]
+    region = src[start:stop]
+    if not _UNBLANKED_RE.search(region):
+        return None
+    blanked = _BLANKABLE_RE.sub(" ", region)
+    return (src[:start] + blanked + src[stop:], first, end - 1)
+
+
 def source_offset(src):
     """offset(lineno, col_offset) -> the index in src of a position the
     lexer placed (a token's, a compile error's), the inverse of its

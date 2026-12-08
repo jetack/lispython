@@ -124,6 +124,35 @@ def macroexpand_1(sexp, scope):
     return macroexpand_1_and_check(sexp, scope)[0]
 
 
+def _expanded_call(sexp, macro, operands):
+    """The expansion of sexp, a call of macro with operands, as nodes."""
+    # Text the macro parses is not this module's source: parse() gives its
+    # nodes and errors no position, and its warnings take the call's line
+    # (MACRO_CALL_POSITION). A positionless call is one a macro function
+    # expands from text it parsed, so its warnings keep the outer call's
+    # line, never line 0.
+    outer_call = MACRO_CALL_POSITION.get()
+    in_macro = MACRO_CALL_POSITION.set(
+        outer_call if outer_call is not None and not sexp.lineno else sexp.position_info
+    )
+    try:
+        expansion = macro(*[_unwrap_literal(o) for o in operands])
+    except LispyCompileError as error:
+        # A macro cannot see its own call form (literal operands arrive
+        # unwrapped), so an error it raises with no position is placed at
+        # the call.
+        if error.lineno is not None:
+            raise
+        raise LispyCompileError(error.msg, sexp) from None
+    finally:
+        MACRO_CALL_POSITION.reset(in_macro)
+    # Python data anywhere in the expansion becomes nodes, and template-built
+    # nodes take the call's position, so tracebacks and compile errors point
+    # at the macro call, not line 0. The expansion is expanded by the next
+    # pass, not this one.
+    return macro_expansion_nodes(expansion, sexp)
+
+
 def _expand_1(sexp, scope, in_quasi, include_meta, expanded):
     """One node's step of macroexpand_1_and_check, as a generator.
 
@@ -165,34 +194,23 @@ def _expand_1(sexp, scope, in_quasi, include_meta, expanded):
             is_call
             and (macro := find_macro(scope.get("__macro_namespace"), name)) is not None
         ):
-            # Text the macro parses is not this module's source: parse()
-            # gives its nodes and errors no position, and its warnings take
-            # the call's line (MACRO_CALL_POSITION). A positionless call is
-            # one a macro function expands from text it parsed, so its
-            # warnings keep the outer call's line, never line 0.
-            outer_call = MACRO_CALL_POSITION.get()
-            in_macro = MACRO_CALL_POSITION.set(
-                outer_call
-                if outer_call is not None and not sexp.lineno
-                else sexp.position_info
-            )
+            # Under a compile recovery (the LSP's), a call whose expansion
+            # raises stands as a FailedMacroCall carrying the error, so only
+            # the call leaves the view. The macro itself runs with no
+            # recovery, so an expansion it runs (macroexpand) never returns
+            # a stand-in to it. A meta form above fails its whole form, as it
+            # changes the macro table.
+            recovering = COMPILE_RECOVERY.get() is not None
+            token = COMPILE_RECOVERY.set(None)
             try:
-                expansion = macro(*[_unwrap_literal(o) for o in operands])
-            except LispyCompileError as error:
-                # A macro cannot see its own call form (literal operands
-                # arrive unwrapped), so an error it raises with no position
-                # is placed at the call.
-                if error.lineno is not None:
+                sexp = _expanded_call(sexp, macro, operands)
+                expanded[0] = True
+            except Exception as error:
+                if not recovering:
                     raise
-                raise LispyCompileError(error.msg, sexp) from None
+                sexp = FailedMacroCall(sexp, error)
             finally:
-                MACRO_CALL_POSITION.reset(in_macro)
-            # Python data anywhere in the expansion becomes nodes, and
-            # template-built nodes take the call's position, so tracebacks and
-            # compile errors point at the macro call, not line 0. The
-            # expansion is expanded by the next pass, not this one.
-            sexp = macro_expansion_nodes(expansion, sexp)
-            expanded[0] = True
+                COMPILE_RECOVERY.reset(token)
         else:
             expanded_list = []
             for x in sexp.list:
@@ -454,9 +472,11 @@ def compile_unit_forms(
     (compiler/utils.py): a loaded expression refused at any depth, else the
     statement whose compile fails, is handed to it and the form goes on
     compiling, so a refusal costs only its innermost expression or
-    statement; only an error it declines fails the form.
-    Macro expansion is a pass over a whole top-level form with no statement
-    structure, so an expansion error always fails its form.
+    statement; only an error it declines fails the form. A macro call whose
+    expansion raises stands as a FailedMacroCall (_expand_1), which raises
+    that error where it compiles, so it costs only the call's value or
+    statement; a defmacro or require that fails still fails its form, since
+    it changes the macro table.
 
     The unit starts exactly as compile_unit's does (_begin_unit, over the
     whole list), and each form compiles in scope as it would in the whole

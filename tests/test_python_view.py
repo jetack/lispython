@@ -230,8 +230,74 @@ class TestLpyRange:
 
 
 class TestFailures:
-    def test_a_parse_error_is_no_view(self):
+    def test_a_parse_error_with_no_other_form_is_no_view(self):
         assert pv.compile_view("(print 1") is None
+        compiled = pv.compile_buffer("; note\n(def f []\n  (print 1\n")
+        assert compiled.view is None and compiled.stage == pv.PARSE_STAGE
+
+    LATER_DEF = '(def g []\n  (print "s")\n  (return undefined-x))\n'
+
+    @pytest.mark.parametrize(
+        ["broken", "message", "error_at"],
+        [
+            ("(def f []\n  (print (\n  (return 1))\n", "'(' was never closed", (3, 3)),
+            ("(def f []\n  (return 1)))\n", "unmatched ')'", (3, 14)),
+            # The string runs on to the later def's quote, which is where the
+            # whole buffer's parse fails; the error is the opening one.
+            (
+                '(def f []\n  (print "abc)\n',
+                "unterminated string literal",
+                (3, 10),
+            ),
+        ],
+    )
+    def test_a_parse_error_blanks_only_its_top_level_form(
+        self, broken, message, error_at
+    ):
+        # Defect: a parse error gives no view, so the rest of the buffer
+        # loses every diagnostic; or the blanked text moves the positions
+        # after it; or an unclosed string is reported at the later quote it
+        # runs on to.
+        src = '(print "before")\n' + broken + "\n" + self.LATER_DEF
+        compiled = pv.compile_buffer(src)
+        assert compiled.view.text == (
+            "print('before')\n\ndef g():\n    print('s')\n    return undefined_x"
+        )
+        [(region, error)] = compiled.failures
+        assert isinstance(region, pv.BlankedRegion)
+        assert error.msg.startswith(message)
+        assert (error.lineno, error.offset) == error_at
+        lines = broken.count("\n") + 1
+        assert (region.lineno, region.end_lineno) == (2, 2 + lines)
+        assert pv.lpy_range(
+            compiled.view, src, *gen_range(compiled.view.text, "undefined_x")
+        ) == gen_range(src, "undefined-x")
+
+    def test_each_broken_form_is_a_failure_beside_the_compile_failures(self):
+        # Defect: only the first parse error is blanked, or the parse
+        # errors drop the compile failures of what is left (or the reverse).
+        src = '(def f []\n  (print 1\n(= a 1)\n(= b ())\n(print "x\n(= c 2)\n'
+        compiled = pv.compile_buffer(src)
+        assert [line for line in compiled.view.text.split("\n") if " = " in line][
+            -3:
+        ] == ["a = 1", f"b = {pv.ANY_VALUE}", "c = 2"]
+        assert [
+            (type(form).__name__, form.lineno, form.col_offset)
+            for form, _ in compiled.failures
+        ] == [("BlankedRegion", 1, 0), ("Paren", 4, 5), ("BlankedRegion", 5, 0)]
+
+    def test_blanking_broken_forms_is_bounded_and_linear(self, time_bound):
+        # Defect: a round per line, per form or per nesting level that
+        # re-reads the whole buffer, or a round that blanks nothing new and
+        # loops.
+        good = "(def g [x]\n  (return (+ x 1)))\n" * 4000
+        deep = "(def f []\n  " + "(" * 20000 + "\n"
+        compiled = pv.compile_buffer(good + deep + good)
+        assert compiled.view.text.count("def g(x):") == 8000
+        [(region, _)] = compiled.failures
+        assert region.lineno == 8001
+        compiled = pv.compile_buffer("(\n" * 2000 + ")\n" * 3000)
+        assert compiled.view is None
 
     @pytest.mark.parametrize(
         "src",
@@ -498,6 +564,55 @@ class TestFailures:
         src = "(defmacro mac []\n  ()\n  (return 1))\n(= y (mac))"
         compiled = pv.compile_buffer(src)
         assert [form.lineno for form, _ in compiled.failures] == [1]
+
+    RAISING_MACRO = '(defmacro bad-mac [x] (raise (ValueError "boom")))\n'
+
+    def test_a_raising_macro_call_costs_only_its_statement(self):
+        # Defect: a macro call whose expansion raises fails its whole
+        # top-level def, so every diagnostic of the rest of it is lost.
+        src = self.RAISING_MACRO + (
+            "(def f []\n  (bad-mac 1)\n  (return undefined-x))\n(= y 2)"
+        )
+        compiled = pv.compile_buffer(src)
+        assert "    return undefined_x" in compiled.view.text.split("\n")
+        assert "y = 2" in compiled.view.text
+        [(form, error)] = compiled.failures
+        assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 1)")
+        assert isinstance(error, ValueError) and str(error) == "boom"
+
+    def test_a_raising_macro_call_in_a_value_stands_as_any(self):
+        # Defect: the statement holding the failed call leaves the view, so
+        # what it binds and the rest of its value are lost.
+        src = self.RAISING_MACRO + "(def f []\n  (= y (+ 1 (bad-mac 2)))\n  (return y))"
+        compiled = pv.compile_buffer(src)
+        lines = compiled.view.text.split("\n")
+        assert f"    y = 1 + {pv.ANY_VALUE}" in lines and "    return y" in lines
+        [(form, _)] = compiled.failures
+        assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 2)")
+
+    def test_a_raising_macro_call_never_recovers_outside_the_lsp(self):
+        # Defect: the stand-in for a failed call reaches a real compile,
+        # which then goes on past the macro's error.
+        from lispy.core.macro import compile_unit
+
+        src = self.RAISING_MACRO + "(def f []\n  (bad-mac 1))"
+        with pytest.raises(ValueError, match="boom"):
+            compile_unit(parser.parse(src), {"__name__": "m"})
+
+    def test_a_failed_macro_calls_lent_operand_falls_back_at_the_cursor(self):
+        # Defect: the failed call another macro made is recorded at that
+        # macro's lent span with none of the user's operands in the view,
+        # yet a cursor on one keeps the view, which lacks it, so the cursor
+        # gets no view at all.
+        src = (
+            "(defmacro refuse [x]\n"
+            "  (from lispy.core.errors [LispyCompileError])\n"
+            '  (raise (LispyCompileError "no" None)))\n'
+            "(defmacro outer [x] (return `(refuse ~x)))\n"
+            "(def k [grid] (print (outer gri|d)))\n(= after 1)"
+        )
+        view = pv.view_at_cursor(*at_bar(src))
+        assert view is not None and view.fallback is True
 
     def test_a_required_modules_error_fails_the_require(self, tmp_path, monkeypatch):
         # Defect: the LSP's recovery reaches the import a require runs, so a

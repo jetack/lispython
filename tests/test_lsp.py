@@ -153,6 +153,26 @@ def test_diagnostics_still_report_the_error(buffer):
     assert diagnostic.range.start.line == 2
 
 
+def test_a_parse_error_read_past_is_an_error_beside_the_compile_warnings():
+    # Defects: a parse error the view was read past is published as a
+    # compile warning, off its own position, or alone, hiding the compile
+    # refusal in a form after it.
+    source = "(def f []\n  (print (\n  (return 1))\n(= b ())\n"
+    found = [
+        (
+            d.severity,
+            d.message.split(":")[0],
+            d.range.start.line,
+            d.range.start.character,
+        )
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [
+        (lsp.DiagnosticSeverity.Error, "Parse error", 1, 2),
+        (lsp.DiagnosticSeverity.Warning, "Compile warning", 3, 5),
+    ]
+
+
 @pytest.mark.parametrize(
     ("source", "line", "underlined"),
     [
