@@ -70,13 +70,20 @@ follows [Semantic Versioning](https://semver.org/).
   reported. Setting the `pythonDiagnostics` initializationOption (default
   `true`) to `false` turns them off; the backend then starts only on the
   first request that needs it (completion, hover, definition).
-- LSP: ty as a Python backend (the `lsp-ty` extra), run only when the
-  `backend` initializationOption is `"ty"`, never as a default. Its rule
-  severities come from the project's `ty.toml` `[rules]`, else
-  `[tool.ty.rules]` in `pyproject.toml` (severities only; paths and other
-  tables ignored), and `; ty: ignore[rule, ...]` silences a line. ty has no
-  per-directory search path, so a script's import of a module beside it
-  (outside the project's import roots) may show as unresolved.
+- LSP: ty as a Python backend (`backend` initializationOption `"ty"`; the
+  default, see Changed). Its rule severities come from the project's
+  `ty.toml` `[rules]`, else `[tool.ty.rules]` in `pyproject.toml`
+  (severities only; paths and other tables ignored), and
+  `; ty: ignore[rule, ...]` silences a line. A script's import of a module,
+  a regular package or a namespace package beside it (`scripts/x.lpy`
+  importing `scripts/helper.py` or `scripts/helpers/util.py`, as
+  `lpy scripts/x.lpy` does) resolves through ty's own lookup in the
+  importing file's directory and those above it, also for the first unsaved
+  buffer of a new script directory. Known limits under ty: a sibling module
+  loses to a same-named module in the project's search paths, a file in a
+  subdirectory of a script directory also resolves its parents' modules,
+  and a file-link script searches its link's directory; basedpyright gives
+  each script its exact search list.
 - A Pygments lexer for lispython (`lispy.highlight.LispythonLexer`),
   registered through the `pygments.lexers` entry point under the aliases
   `lispython` and `lpy` and the `*.lpy` filename, so Markdown fences, Sphinx
@@ -111,6 +118,15 @@ follows [Semantic Versioning](https://semver.org/).
 - `(sub x)` with no index is refused ("(sub ...) is missing its index"),
   as `(. x)` is. It compiled to `x` itself, so `(= (sub a) 1)` rebound `a`
   and `(del (sub a))` deleted it.
+- LSP: the default Python backend is ty, and `lispython[lsp]` installs ty
+  (`lispython[lsp-ty]` is the same extra); basedpyright moves to the new
+  `lispython[lsp-basedpyright]` extra. With no `backend` setting the LSP
+  runs ty when installed, else basedpyright, else pyrefly. An existing
+  install that upgrades `lispython[lsp]` gets ty beside the basedpyright it
+  already has and switches to ty: to keep basedpyright, set the `backend`
+  initialization option to `"basedpyright"` (and install
+  `lispython[lsp-basedpyright]`). Under ty, `; pyright: ignore` comments
+  suppress nothing; ty reads `; ty: ignore`.
 - nREPL: the server no longer waits for a plain eval before reading the next
   request, so an endless eval can be interrupted, and closing the client
   stops it, where before only killing the server did. A later non-eval

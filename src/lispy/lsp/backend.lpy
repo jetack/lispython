@@ -1,5 +1,5 @@
-;; The Python backend client: one Python language server (basedpyright,
-;; pyrefly, or ty when named) per project, run as a subprocess LSP over the
+;; The Python backend client: one Python language server (ty, basedpyright
+;; or pyrefly) per project, run as a subprocess LSP over the
 ;; project's view root (python_view.lpy), so lispython's LSP can ask it about
 ;; the compiled buffer (design: the vault page "LSP Python Delegation").
 ;;
@@ -120,17 +120,20 @@
 ;; Backend name -> a function giving its argv, or None when it is not
 ;; installed.  "off" is the name of no backend.  A test adds a fake backend
 ;; here (any LSP over stdio).  With no backend setting, the first installed
-;; of DEFAULT-BACKENDS runs (resolve-backend): basedpyright, because pyrefly
-;; has no per-file search path (a file-link script's imports resolve wrongly
-;; under it; pyright gives each script its own executionEnvironment) and
-;; reports more false positives on unannotated code; pyrefly starts faster
-;; and takes about a third of the memory.  ty runs only when the setting
-;; names it, never as a default even when it is the only one installed: it
-;; has no per-directory or per-file search path at all (every module gets
-;; the default list, so a script's sibling imports resolve wrongly), and
-;; its 1.x releases are young.
+;; of DEFAULT-BACKENDS runs (resolve-backend): ty first, because it starts
+;; and answers several times faster at a fraction of the memory (numpy
+;; project, real LSP: first completion 0.53-0.62 s against basedpyright's
+;; 2.7-2.8 s, warm completion about 40 ms against 360 ms, diagnostics after
+;; an edit about 8 ms against 280 ms; first completion in a 3.9k-line file
+;; 4.4 s against 8.6 s); ty resolves a script's sibling imports through its
+;; own per-directory lookup, which differs from Python in a few cases
+;; (write-ty-config).  basedpyright next, which alone gives every script its
+;; exact search list (executionEnvironments, rooted at a file for a
+;; file-link script) and is stricter on unannotated None and unbound names;
+;; pyrefly last, which has no per-file search list either and reports more
+;; false positives on unannotated code.
 (= OFF "off")
-(= DEFAULT-BACKENDS (, "basedpyright" "pyrefly"))
+(= DEFAULT-BACKENDS (, "ty" "basedpyright" "pyrefly"))
 (= BACKENDS {"basedpyright" _basedpyright-argv
              "pyrefly" _pyrefly-argv
              "ty" _ty-argv})
@@ -1193,7 +1196,13 @@
       (= uri (.backend-uri self lpy-uri))
       (if (and (is-not uri None) (not-in uri changed))
           (.append changed uri)))
-    (= changes (+ [(lsp.FileEvent :uri uri :type lsp.FileChangeType.Changed)
+    ;; A link the sweep made is Created: ty takes a Changed event of a file
+    ;; it never saw as nothing, so a sibling .py linked beside a script's
+    ;; view file would stay unresolved there.
+    (= changes (+ [(lsp.FileEvent :uri (.as-uri (pathlib.Path path))
+                                  :type lsp.FileChangeType.Created)
+                   for path in sweep.made]
+                  [(lsp.FileEvent :uri uri :type lsp.FileChangeType.Changed)
                    for uri in changed]
                   [(lsp.FileEvent :uri (.as-uri (pathlib.Path path))
                                   :type lsp.FileChangeType.Deleted)

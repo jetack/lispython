@@ -3,7 +3,7 @@
 A test whose defect does not depend on the backend runs on every installed
 one; ``on(name, ...)`` narrows it: to basedpyright for a behaviour only it
 has (its definition walk-up, incomplete lists, keyword items, its label
-shapes), or away from ty for a search environment it lacks. ``once`` marks a
+shapes, a file-link script's own search list). ``once`` marks a
 test that never asks a real one (an off backend, a stubbed answer): it runs
 on the backend the server picks by default (conftest skips it on the
 others).
@@ -11,16 +11,21 @@ others).
 
 import pytest
 
-# Every key of lispy.lsp.backend.BACKENDS: its DEFAULT_BACKENDS first, in
-# their order, then ty, which runs only when the setting names it (a test
-# pins both); not imported, so collecting the tests never loads the LSP.
-REAL_BACKENDS = ("basedpyright", "pyrefly", "ty")
+# Every key of lispy.lsp.backend.BACKENDS, in DEFAULT_BACKENDS order (a test
+# pins it); not imported, so collecting the tests never loads the LSP.
+REAL_BACKENDS = ("ty", "basedpyright", "pyrefly")
 
-# The real backends that give a search environment its own search list
-# (pyright's executionEnvironments, pyrefly's nested pyrefly.toml): a test of
-# a script directory's own list runs on these. ty has none
-# (test_ty_has_no_per_directory_search_path).
-SEARCH_ENVIRONMENT_BACKENDS = ("basedpyright", "pyrefly")
+# The real backends that resolve a script directory's own modules (pyright's
+# executionEnvironments, pyrefly's nested pyrefly.toml, ty's per-directory
+# lookup beside the importing file): a test of a script's sibling import
+# runs on these.
+SEARCH_ENVIRONMENT_BACKENDS = ("ty", "basedpyright", "pyrefly")
+
+# Those whose script directory list is exactly its run's: ty looks beside
+# the importing file only after its search paths, and from a file link's
+# own directory (card TASK-1737), so a test of the order of a script's list,
+# or of a file-link script's real directory, runs on these.
+EXACT_SEARCH_BACKENDS = ("basedpyright", "pyrefly")
 
 # The marker of a test that runs once, on the default backend.
 ONCE_MARKER = "lsp_backend_once"
@@ -33,6 +38,11 @@ def on(*names):
 
 
 basedpyright_only = on("basedpyright")
+
+# A stubbed-answer test of the completion answer cache (server.lpy,
+# CompletionCache): it needs a backend whose answers are kept, so never ty,
+# whose answers never are (backend.COMPLETIONS_PER_WORD).
+kept_answers = on("basedpyright")
 
 
 def once(test):

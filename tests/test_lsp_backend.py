@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import pathlib
-import re
 import signal
 import subprocess
 import sys
@@ -31,7 +30,11 @@ from lsprotocol import types as lsp
 from pygls.lsp.client import LanguageClient
 
 import lispy  # noqa: F401  (registers the .lpy importer)
-from tests.lsp_backends import REAL_BACKENDS, SEARCH_ENVIRONMENT_BACKENDS
+from tests.lsp_backends import (
+    EXACT_SEARCH_BACKENDS,
+    REAL_BACKENDS,
+    SEARCH_ENVIRONMENT_BACKENDS,
+)
 
 backend = importlib.import_module("lispy.lsp.backend")
 pv = importlib.import_module("lispy.lsp.python_view")
@@ -200,9 +203,10 @@ def fake_argv(fake_script):
 
 @pytest.fixture
 def fake_default(monkeypatch, fake_argv):
-    """The fake stands for basedpyright, the default backend (pyrefly is made
-    not installed, so it is not the fallback), so Backends resolves to it
-    whatever is installed."""
+    """The fake stands for basedpyright, the default backend (ty, which comes
+    before it, and pyrefly are made not installed), so Backends resolves to
+    it whatever is installed."""
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: fake_argv)
 
@@ -265,12 +269,19 @@ def kill_quietly(pid):
 
 
 def test_backend_setting(monkeypatch):
-    # Defects: with no setting, pyrefly runs where basedpyright is installed
-    # too (its imports of a file-link script resolve wrongly), or the default
-    # picks a backend that is not installed; or an explicit backend that is
-    # missing falls back to another one.
+    # Defects: with no setting, ty is not the one picked where it is
+    # installed beside the others, pyrefly runs where basedpyright is
+    # installed too (its imports of a file-link script resolve wrongly), or
+    # the default picks a backend that is not installed; or an explicit
+    # backend that is missing falls back to another one.
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: ["ty", "server"])
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: ["node", "bp"])
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: ["pyrefly", "lsp"])
+    assert backend.resolve_backend(None) == "ty"
+    assert backend.resolve_backend({"backend": None}) == "ty"
+    assert backend.resolve_backend({"backend": "basedpyright"}) == "basedpyright"
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
+    assert backend.resolve_backend({"backend": "ty"}) == "off"
     assert backend.resolve_backend(None) == "basedpyright"
     assert backend.resolve_backend({"backend": None}) == "basedpyright"
     assert backend.resolve_backend({"backend": "pyrefly"}) == "pyrefly"
@@ -292,17 +303,16 @@ def test_the_real_backend_tests_cover_every_backend():
     assert set(REAL_BACKENDS) == set(backend.BACKENDS)
 
 
-def test_ty_runs_only_when_named(monkeypatch):
-    # Defect: ty is picked with no backend setting, even as the only
-    # installed backend (its imports of a script's siblings resolve wrongly:
-    # it has no per-directory search path), or naming it does not run it.
+def test_every_backend_is_a_default_in_order(monkeypatch):
+    # Defects: a backend runs only when named (ty, before it got per-directory
+    # search paths), or the default order is not ty, basedpyright, pyrefly:
+    # with only pyrefly and ty installed, pyrefly would win.
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: None)
-    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
+    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: ["pyrefly", "lsp"])
     monkeypatch.setitem(backend.BACKENDS, "ty", lambda: ["ty", "server"])
-    assert backend.resolve_backend(None) == "off"
-    assert backend.resolve_backend({"backend": "ty"}) == "ty"
-    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
-    assert backend.resolve_backend({"backend": "ty"}) == "off"
+    assert backend.resolve_backend(None) == "ty"
+    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
+    assert backend.resolve_backend(None) == "ty"
 
 
 @pytest.mark.parametrize(
@@ -316,6 +326,7 @@ def test_off_never_spawns(
     # place, the default starts on a plain install, or a request on an off
     # backend raises.
     argv = fake_argv if installed else None
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: argv)
     folder = SimpleNamespace(uri=project.as_uri())
@@ -976,6 +987,7 @@ LAUNCHER = textwrap.dedent(
     from lispy.lsp import backend
 
     fake = [sys.executable, sys.argv[1], "--linger"]
+    backend.BACKENDS["ty"] = lambda: None
     backend.BACKENDS["pyrefly"] = lambda: None
     backend.BACKENDS["basedpyright"] = lambda: fake
 
@@ -1500,16 +1512,10 @@ def test_real_backend_follows_a_config_a_save_changed(project, tmp_path, name):
     assert after == [lsp.DiagnosticSeverity.Error]
 
 
-@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
-def test_real_backend_searches_a_script_directory_only_for_its_files(
-    project, tmp_path, name
-):
-    # Defects: the backend's search paths are one list for the whole
-    # project, so scripts/ (searched only by `lpy scripts/x.lpy`) answers
-    # a root module's (import helper), which `lpy main.lpy` fails; and the
-    # view root, searched first, answers scripts/x.lpy's (import utils)
-    # with the root utils.py, where `lpy scripts/x.lpy` imports
-    # scripts/utils.py.
+def script_directory_diagnostics(project, tmp_path, name, settled):
+    """The backend's messages for main.lpy and scripts/x.lpy of a project
+    whose root and scripts/ each hold a utils.py, and scripts/ a helper.py,
+    once settled(main_messages, script_messages) or after 30 s."""
     argv = backend.backend_argv(name)
     if argv is None:
         pytest.skip(f"{name} is not installed (its lsp extra)")
@@ -1534,17 +1540,6 @@ def test_real_backend_searches_a_script_directory_only_for_its_files(
         found = client.diagnostics_for(uri, views[uri].text)
         return None if found is None else [d.message for d, _ in found]
 
-    def settled():
-        # Each buffer's positive control: the error the right resolution
-        # gives (scripts/utils has no only_in_root; no helper beside main).
-        main_found, script_found = messages(main), messages(script)
-        return (
-            main_found is not None
-            and any("helper" in m for m in main_found)
-            and script_found is not None
-            and any("only_in_root" in m for m in script_found)
-        )
-
     async def scenario():
         try:
             await client.request(
@@ -1553,7 +1548,7 @@ def test_real_backend_searches_a_script_directory_only_for_its_files(
             for path, text in sources.items():
                 client.push_buffer(path.as_uri(), text, views[path.as_uri()])
             deadline = asyncio.get_running_loop().time() + 30
-            while not settled():
+            while not settled(messages(main), messages(script)):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -1566,8 +1561,44 @@ def test_real_backend_searches_a_script_directory_only_for_its_files(
 
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
-    main_found, script_found = run_bounded(scenario(), timeout=90)
+    return run_bounded(scenario(), timeout=90)
+
+
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+def test_real_backend_never_searches_a_script_directory_for_a_root_module(
+    project, tmp_path, name
+):
+    # Defect: the backend's search paths are one list for the whole
+    # project, so scripts/ (searched only by `lpy scripts/x.lpy`) answers
+    # a root module's (import helper), which `lpy main.lpy` fails.
+    main_found, _ = script_directory_diagnostics(
+        project,
+        tmp_path,
+        name,
+        lambda main, script: main is not None and any("helper" in m for m in main),
+    )
     assert main_found is not None and any("helper" in m for m in main_found)
+
+
+# Not ty: the root utils.py, a search path, wins over scripts/utils.py beside
+# the script (TASK-1737, case a).
+@pytest.mark.parametrize("name", list(EXACT_SEARCH_BACKENDS))
+def test_real_backend_searches_a_script_directory_first_for_its_files(
+    project, tmp_path, name
+):
+    # Defect: the view root, searched first, answers scripts/x.lpy's
+    # (import utils) with the root utils.py, where `lpy scripts/x.lpy`
+    # imports scripts/utils.py.
+    _, script_found = script_directory_diagnostics(
+        project,
+        tmp_path,
+        name,
+        # Positive control: the error the right resolution gives
+        # (scripts/utils has no only_in_root).
+        lambda main, script: (
+            script is not None and any("only_in_root" in m for m in script)
+        ),
+    )
     assert script_found is not None
     assert any("only_in_root" in m for m in script_found)
     assert not any("only_in_scripts" in m for m in script_found)
@@ -2939,8 +2970,8 @@ def test_an_outside_package_overlay_never_writes_through_a_swapped_link(
     victim = tmp_path / "victim"
     real_view_dir = pv._real_view_dir
 
-    def swapping(root, directory):
-        real_view_dir(root, directory)
+    def swapping(root, directory, gone):
+        real_view_dir(root, directory, gone)
         # _write-shadows' own call for the base, after both shadows: swap
         # .outside for a link to a copy of it elsewhere.
         if directory == str(outside_view) and (outside_view / "t.py").exists():
@@ -3255,77 +3286,6 @@ def test_pyrefly_takes_search_path_from_a_directory_config_only(tmp_path):
     )
 
 
-def _ty_error_names(tmp_path, root_text, nested_text=None):
-    # The sorted rule names of the errors `ty check` reports on
-    # proj/my scripts/a.py, under a proj/ty.toml [environment] of the
-    # interpreter, no first-party root and root_text, and nested_text as
-    # proj/my scripts/ty.toml (none when None); {lib} in either is out/lib.
-    # a.py imports helper (only out/lib holds it), adds a str to helper.X
-    # (an int: an error only when the import resolved) and assigns a str to
-    # an int (an error unless a config read for a.py turns it off).  The
-    # directory's name holds a space, as ty prints it in each line.
-    proj = tmp_path / "proj"
-    scripts = proj / "my scripts"
-    scripts.mkdir(parents=True)
-    lib = tmp_path / "out" / "lib"
-    lib.mkdir(parents=True)
-    (lib / "helper.py").write_text("X = 1\n")
-    (scripts / "a.py").write_text('import helper\nhelper.X + ""\nY: int = ""\n')
-    (proj / "ty.toml").write_text(
-        f"[environment]\npython = {json.dumps(sys.executable)}\nroot = []\n"
-        + root_text.format(lib=json.dumps(str(lib)))
-    )
-    if nested_text is not None:
-        (scripts / "ty.toml").write_text(nested_text.format(lib=json.dumps(str(lib))))
-    found = subprocess.run(
-        [backend.backend_argv("ty")[0], "check", "--project", str(proj)]
-        + ["--output-format", "concise", "--color", "never"]
-        + [str(scripts / "a.py")],
-        cwd=proj,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    # Each line is path:line:col: error[rule] message; the path may hold a
-    # space, so the rule is read from the suffix after it.
-    return sorted(re.findall(r":\d+:\d+: error\[([\w-]+)\]", found.stdout))
-
-
-@pytest.mark.skipif(
-    backend.backend_argv("ty") is None, reason="ty is not installed (the lsp-ty extra)"
-)
-def test_ty_has_no_per_directory_search_path(tmp_path):
-    # Trip-wire for ty's documented limit (see write-ty-config): it reads no
-    # nested ty.toml (astral-sh/ty#2034, #819), and [[overrides]] takes no
-    # environment, so every module gets the view root's one search list and
-    # ShadowManifest.environments goes unused under ty.
-    # Control: with no search path the import is unresolved, which proves
-    # import-not-found is ty's name for it.
-    assert _ty_error_names(tmp_path / "no search path", "") == [
-        "import-not-found",
-        "invalid-assignment",
-    ]
-    # Control: the same search path in the root config resolves the import,
-    # so the str + int is the error it can now see.
-    assert _ty_error_names(tmp_path / "root paths", "extra-paths = [{lib}]\n") == [
-        "invalid-assignment",
-        "unsupported-operator",
-    ]
-    # A ty.toml in scripts/ beside a.py, with a search path and a rule off,
-    # is not read: the import stays unresolved, the assignment reported.
-    names = _ty_error_names(
-        tmp_path / "nested config",
-        "",
-        "[environment]\nextra-paths = [{lib}]\n"
-        '[rules]\ninvalid-assignment = "ignore"\n',
-    )
-    assert names == ["import-not-found", "invalid-assignment"], (
-        "ty now reads a nested ty.toml: write each search environment's "
-        "search paths there in write-ty-config, narrow no test to the "
-        "backends with search environments for ty, and drop this test"
-    )
-
-
 @pytest.mark.parametrize(
     "name", [name for name in REAL_BACKENDS if name == "basedpyright"]
 )
@@ -3378,7 +3338,8 @@ def test_real_backend_resolves_an_import_of_a_root_script_linked_out(tmp_path, n
     assert not any("helper" in m and "nowhere" not in m for m in found), found
 
 
-@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+# Not ty: it looks beside the link, not the real file (TASK-1737, case c).
+@pytest.mark.parametrize("name", list(EXACT_SEARCH_BACKENDS))
 def test_real_backend_resolves_an_lpy_sibling_of_a_script_linked_out(tmp_path, name):
     # Defect: /out, the real directory of proj/scripts/t.lpy -> /out/t.lpy,
     # is searched as itself, where sib.lpy has no .py, so the backend
@@ -3515,6 +3476,56 @@ def test_real_backend_resolves_a_file_link_scripts_own_import(tmp_path, name):
     assert not any("helper" in m and "nowhere" not in m for m in found), found
 
 
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, name):
+    # Defect: the project .venv's site-packages is searched before the
+    # project (ty searches extra-paths before every root), so a wheel's
+    # top-level utils.py answers main.lpy's (import utils), where `python
+    # main.py` imports the project's utils.py from sys.path[0].
+    argv = backend.backend_argv(name)
+    if argv is None:
+        pytest.skip(f"{name} is not installed (its lsp extra)")
+    proj = tmp_path / "proj"
+    site = proj / ".venv" / "lib" / "python3.99" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "utils.py").write_text("only_in_site = 1\n")
+    (proj / "utils.py").write_text("only_in_project = 1\n")
+    source = "(import utils)\n(print utils.only-in-project utils.nowhere)\n"
+    (proj / "main.lpy").write_text(source)
+    client = backend.BackendClient(view_root(proj, tmp_path), argv, name=name)
+    uri = (proj / "main.lpy").as_uri()
+    view = pv.compile_view(source)
+
+    def messages():
+        found = client.diagnostics_for(uri, view.text)
+        return None if found is None else [d.message for d, _ in found]
+
+    async def scenario():
+        try:
+            await client.request(
+                lsp.TEXT_DOCUMENT_HOVER, hover_params(client.backend_uri(uri))
+            )
+            client.push_buffer(uri, source, view)
+            deadline = asyncio.get_running_loop().time() + 30
+            # The positive control: utils resolved, so its missing attribute.
+            while not any("nowhere" in m for m in messages() or []):
+                heard.clear()
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(heard.wait(), left)
+            return messages()
+        finally:
+            await client.shutdown()
+
+    heard = asyncio.Event()
+    client.on_diagnostics = lambda lpy_uri: heard.set()
+    found = run_bounded(scenario(), timeout=90)
+    assert found is not None and any("nowhere" in m for m in found), found
+    assert not any("only_in_project" in m for m in found), found
+
+
 def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):
     # Defect: each open whose environment is new schedules a sweep of its
     # own, so two opens in one new directory (or a folders change, which
@@ -3548,23 +3559,53 @@ def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):
     ]
 
 
+# What scripts/ holds beside the script, the script's import of it, and the
+# name an unresolved-import message would carry.
+SCRIPT_SIBLINGS = {
+    "module": ({"sibling.py": "X = 1\n"}, "(import sibling)", "sibling.X", "sibling"),
+    "namespace-package": (
+        {"helpers/util.py": "X = 1\n"},
+        "(from helpers [util])",
+        "util.X",
+        "helpers",
+    ),
+    "lpy-namespace-package": (
+        {"helpers/util.lpy": "(= X 1)\n"},
+        "(from helpers [util])",
+        "util.X",
+        "helpers",
+    ),
+    "regular-package": (
+        {"hp/__init__.py": "", "hp/util.py": "X = 1\n"},
+        "(from hp [util])",
+        "util.X",
+        "hp",
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", list(SCRIPT_SIBLINGS))
 @pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
 def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
-    project, tmp_path, name
+    project, tmp_path, name, layout
 ):
     # Defects: a buffer of scripts/y.lpy not yet on disk, opened while the
     # backend runs, is analysed under the default search list, so its
-    # (import sibling) of scripts/sibling.py, which `python scripts/y.py`
-    # resolves, is reported unresolved until the first save; or the
-    # running backend does not take the config the open's sweep wrote (a
-    # new nested pyrefly.toml, a new executionEnvironments entry).
+    # import of a module, a regular package or a namespace package (.py or
+    # .lpy) in scripts/, which `python scripts/y.py` resolves, is reported
+    # unresolved until the first save (under ty, whose lookup beside the
+    # view file finds only what the view mirrors there); or the running
+    # backend does not take the config the open's sweep wrote (a new nested
+    # pyrefly.toml, a new executionEnvironments entry).
     argv = backend.backend_argv(name)
     if argv is None:
         pytest.skip(f"{name} is not installed (its lsp extra)")
+    files, import_form, use, sibling = SCRIPT_SIBLINGS[layout]
     scripts = project / "scripts"
-    scripts.mkdir()
-    (scripts / "sibling.py").write_text("X = 1\n")
-    source = "(import sibling)\n(import no-such-module-anywhere)\n(print sibling.X)\n"
+    for rel, text in files.items():
+        (scripts / rel).parent.mkdir(parents=True, exist_ok=True)
+        (scripts / rel).write_text(text)
+    source = f"{import_form}\n(import no-such-module-anywhere)\n(print {use})\n"
     view = pv.compile_view(source)
     main_source = "(= y 1)\n"
     main_view = pv.compile_view(main_source)
@@ -3589,9 +3630,10 @@ def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     def settled():
         # Positive control: the module no directory holds is reported.
         found = messages(script, view.text) or []
-        return any("no_such_module" in m for m in found) and not any(
-            "sibling" in m for m in found
-        )
+        return any("no_such_module" in m for m in found) and not unresolved(found)
+
+    def unresolved(found):
+        return [m for m in found if sibling in m or "util" in m]
 
     async def scenario():
         try:
@@ -3617,7 +3659,7 @@ def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
     assert found is not None and any("no_such_module" in m for m in found)
-    assert not any("sibling" in m for m in found)
+    assert unresolved(found) == []
 
 
 # Runs lispython's LSP with its real backends, and one extra request,

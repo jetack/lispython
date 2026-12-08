@@ -1867,7 +1867,8 @@ class TestShadows:
         # its other modules in the view, so a pure-.py package beside them
         # resolves to the real directory, where pyrefly analyses it under
         # the project's own config (or none) and it cannot see the shadows.
-        # A namespace package or a hidden directory is never linked.
+        # A namespace package is linked as a package is; a hidden directory
+        # never is.
         project, root = tmp_path / "project", tmp_path / "view"
         src = project / "src"
         for name, text in [
@@ -1884,13 +1885,90 @@ class TestShadows:
         view_src = root / "src"
         for _ in range(2):  # the second sweep keeps every link
             pv.write_shadows(str(project), str(root))
-            for name in ["purepkg", "top.py", "top.pyi"]:
+            for name in ["purepkg", "top.py", "top.pyi", "nsdir"]:
                 assert os.readlink(view_src / name) == str(src / name)
-            assert not os.path.lexists(view_src / "nsdir")
             assert not os.path.lexists(view_src / ".hidden")
             lpkg = view_src / "lpkg"
             assert lpkg.is_dir() and not lpkg.is_symlink()
             assert (lpkg / "core.py").is_file() and not (lpkg / "core.py").is_symlink()
+
+    def test_a_linked_namespace_portion_turns_real_when_a_script_opens_in_it(
+        self, tmp_path
+    ):
+        # Defect: scripts/, a namespace portion of the project root's script
+        # main.lpy, is linked whole while no script of it is open; once
+        # scripts/y.lpy opens unsaved, the link stays, so the mirror of its
+        # directory is refused and ty, which looks beside the view file,
+        # finds none of its siblings.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= m 1)")
+        scripts = project / "scripts"
+        self.write(scripts / "sibling.py", "X = 1")
+        self.write(scripts / "helpers" / "util.py", "X = 1")
+        manifest = pv.ShadowManifest()
+        pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert os.readlink(root / "scripts") == str(scripts)
+        pv.write_shadows(
+            str(project),
+            str(root),
+            manifest=manifest,
+            open_paths=[str(scripts / "y.lpy")],
+        )
+        view_scripts = root / "scripts"
+        assert view_scripts.is_dir() and not view_scripts.is_symlink()
+        assert os.readlink(view_scripts / "sibling.py") == str(scripts / "sibling.py")
+        assert os.readlink(view_scripts / "helpers") == str(scripts / "helpers")
+
+    def test_a_link_to_a_directory_on_the_way_is_never_linked(self, tmp_path):
+        # Defect: proj/up -> .. (or scripts/back -> the project root) is
+        # linked into the view as a namespace portion, and pyrefly's walk of
+        # the view follows it through the whole parent tree until the file
+        # system loop stops it.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= m 1)")
+        scripts = project / "scripts"
+        self.write(scripts / "sibling.py", "X = 1")
+        (project / "up").symlink_to("..")
+        (project / "itself").symlink_to(".")
+        (scripts / "back").symlink_to(project)
+        (scripts / "loop").symlink_to(scripts)
+        (project / "lib").mkdir()
+        (scripts / "lib").symlink_to(project / "lib")
+        pv.write_shadows(
+            str(project),
+            str(root),
+            manifest=pv.ShadowManifest(),
+            open_paths=[str(scripts / "y.lpy")],
+        )
+        for name in ["up", "itself", "scripts/back", "scripts/loop"]:
+            assert not os.path.lexists(root / name)
+        # A link elsewhere in the project is a namespace portion like any.
+        assert os.readlink(root / "scripts" / "lib") == str(scripts / "lib")
+        assert os.readlink(root / "lib") == str(project / "lib")
+
+    def test_what_a_replaced_directory_link_showed_is_reported(self, tmp_path):
+        # Defect: the link to scripts/ an earlier sweep made is removed when
+        # scripts/y.lpy opens, and neither what is linked again in its place
+        # nor what is not (a hidden directory's module) is reported, so the
+        # backend keeps a file the view no longer has.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= m 1)")
+        scripts = project / "scripts"
+        self.write(scripts / "sibling.py", "X = 1")
+        self.write(scripts / ".cache" / "h.py", "h = 1")
+        manifest = pv.ShadowManifest()
+        pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert os.readlink(root / "scripts") == str(scripts)
+        sweep = pv.write_shadows(
+            str(project),
+            str(root),
+            manifest=manifest,
+            open_paths=[str(scripts / "y.lpy")],
+        )
+        view_scripts = root / "scripts"
+        assert str(view_scripts / ".cache" / "h.py") in sweep.removed
+        assert str(view_scripts / "sibling.py") in sweep.made
+        assert str(view_scripts / "sibling.py") not in sweep.removed
 
     def test_a_package_that_lost_its_last_lpy_is_linked_at_once(self, tmp_path):
         # Defect: the package's view directory from the sweep before, still
@@ -2668,8 +2746,8 @@ class TestShadows:
                 found = [p for p in found if not p.endswith("y.lpy")]
             return found
 
-        def slow_dir(root, directory):
-            real_dir(root, directory)
+        def slow_dir(root, directory, gone):
+            real_dir(root, directory, gone)
             util = directory.endswith(os.path.join("pkg", "util"))
             fresh = threading.current_thread().name == "fresh"
             if fresh and util and not paused.is_set():
@@ -2714,8 +2792,8 @@ class TestShadows:
         util, view_util = project / "pkg" / "util", str(root / "pkg" / "util")
         real_dir = pv._real_view_dir
 
-        def foreign(root, directory):
-            real_dir(root, directory)
+        def foreign(root, directory, gone):
+            real_dir(root, directory, gone)
             if directory == view_util:
                 shutil.rmtree(directory)
                 os.symlink(util, directory)
@@ -2767,7 +2845,9 @@ class TestShadows:
         (root / ".top.py.dead.tmp").symlink_to(project / "top.lpy")
         os.utime(root / ".top.py.dead.tmp", (old, old), follow_symlinks=False)
         self.write(root / "tmplive.tmp", "theirs")
+        # Gone whole: an empty lib/ left behind is a namespace portion, linked.
         (project / "lib" / "m.lpy").unlink()
+        (project / "lib").rmdir()
         pv.write_shadows(str(project), str(root))
         assert sorted(os.listdir(root)) == [".lock", "tmplive.tmp", "top.py"]
 
@@ -3184,9 +3264,9 @@ class TestShadows:
         # another table (environment, src, overrides) is copied, so ty reads
         # the project's directories instead of the view's; a severity ty
         # refuses is copied, so ty drops the whole file with the search
-        # paths; ty.toml does not win over [tool.ty]; the view root is a
-        # first-party root (ty then searches it beside extra-paths); or a
-        # path TOML must escape breaks the file.
+        # paths; ty.toml does not win over [tool.ty]; the search paths are
+        # not ty's roots in the view's order; or a path TOML must escape
+        # breaks the file.
         project, root = tmp_path / 'p "q" \\ é', tmp_path / "view"
         project.mkdir()
         (project / "ty.toml").write_text(
@@ -3206,8 +3286,8 @@ class TestShadows:
         assert self.ty_config(project, root) == {
             "environment": {
                 "python": sys.executable,
-                "root": [],
-                "extra-paths": [str(root), str(project)],
+                "root": [str(root), str(project)],
+                "extra-paths": [],
             },
             "rules": {"possibly-unresolved-reference": "warn", "all": "error"},
         }
@@ -3234,7 +3314,68 @@ class TestShadows:
         (project / "ty.toml").write_text('[rules]\nunresolved-reference = "error"\n')
         config = self.ty_config(project, root, check_types=False)
         assert config["rules"] == {"all": "ignore"}
-        assert config["environment"]["extra-paths"] == [str(root), str(project)]
+        assert config["environment"]["root"] == [str(root), str(project)]
+
+    def test_an_open_script_dir_in_a_linked_package_is_reached_through_the_link(
+        self, tmp_path, caplog
+    ):
+        # Defect: the open, unsaved src/pkg/my-res/x.lpy has its directory
+        # mirrored after src/pkg was linked whole into the view, so the
+        # write through that link is refused and logged on every sweep.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "src" / "other.lpy", "(= o 1)")
+        self.write(project / "src" / "pkg" / "__init__.py", "")
+        self.write(project / "src" / "pkg" / "my-res" / "helper.py", "h = 1")
+        script = project / "src" / "pkg" / "my-res" / "x.lpy"
+        with caplog.at_level("WARNING", logger="lispy"):
+            pv.write_shadows(
+                str(project),
+                str(root),
+                manifest=pv.ShadowManifest(),
+                open_paths=[str(script)],
+            )
+        assert [r.getMessage() for r in caplog.records] == []
+        assert (root / "src" / "pkg").is_symlink()
+        assert (root / "src" / "pkg" / "my-res" / "helper.py").is_file()
+
+    def test_a_view_directory_a_link_replaces_reports_its_files(self, tmp_path):
+        # Defect: once pkg/ holds no .lpy, its real view directory (the
+        # overlay around m.lpy's shadow) is replaced by one link, and the
+        # links and shadow that were in it go with no event, so a backend
+        # keeps the gone pkg/m.py and the old pkg/a.py link.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= y 1)")
+        self.write(project / "pkg" / "__init__.py", "")
+        self.write(project / "pkg" / "a.py", "a = 1")
+        self.write(project / "pkg" / "m.lpy", "(= m 1)")
+        manifest = pv.ShadowManifest()
+        pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert (root / "pkg" / "m.py").is_file()
+        assert not (root / "pkg").is_symlink()
+        (project / "pkg" / "m.lpy").unlink()
+        sweep = pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert (root / "pkg").is_symlink()
+        view_pkg = str(root / "pkg")
+        assert sweep.removed == [os.path.join(view_pkg, "m.py")]
+        assert sweep.made == [
+            view_pkg,
+            os.path.join(view_pkg, "__init__.py"),
+            os.path.join(view_pkg, "a.py"),
+        ]
+
+    def test_ty_searches_every_path_as_a_root_site_packages_last(self, tmp_path):
+        # Defects: the view root is no ty root (root = []), so ty's own
+        # lookup in a script's directory, which applies only to a file under
+        # a root and under no extra-path, is off and a script's sibling
+        # import is unresolved; or a path is an extra-path, which ty
+        # searches before every root, so a real .py beats its view shadow or
+        # a site-packages module the project's own.
+        project, root = tmp_path / "project", tmp_path / "view"
+        site = project / ".venv" / "lib" / "python3.99" / "site-packages"
+        site.mkdir(parents=True)
+        environment = self.ty_config(project, root)["environment"]
+        assert environment["root"] == [str(root), str(project), str(site)]
+        assert environment["extra-paths"] == []
 
     def test_a_refused_pyrefly_config_keeps_the_views_own_settings(
         self, tmp_path, caplog

@@ -2185,19 +2185,25 @@
       (raise)))
   (return True))
 
-(def _link-if-changed [root path target]
+(def _link-if-changed [root path target made dropped]
   "Make path, in view root root, a symlink to target unless it already is
-   one; True when made.  Created under a unique temporary name and moved
-   over path with os.replace, as _write-if-changed writes, and refused
-   (OSError) when path's directory leaves root.  A view directory at path
-   (one that held .lpy shadows and no longer does) is removed first; rmtree
-   unlinks the links in it, never what they name."
+   one, appending it to made when made or retargeted.  Created under a
+   unique temporary name and moved over path with os.replace, as
+   _write-if-changed writes, and refused (OSError) when path's directory
+   leaves root.  A view directory at path (one that held .lpy shadows and
+   no longer does) is removed first; rmtree unlinks the links in it, never
+   what they name.  Its links and .py files, which _sweep-orphans then never
+   sees, go to dropped when the new link leaves no file there, else to
+   made, since the file there is now another (the real module, not its old
+   shadow or link), so a backend can be told of each."
   (if (and (osp.islink path) (== (os.readlink path) target))
-      (return False))
+      (return))
   (= directory (osp.dirname path))
   (_check-in-root root directory)
+  (= gone [])
   (if (and (osp.isdir path) (not (osp.islink path)))
-      (shutil.rmtree path))
+      (do (= gone (_exposed-files path))
+          (shutil.rmtree path)))
   (os.makedirs directory :exist-ok True)
   (= tmp (osp.join directory
                    f".{(osp.basename path)}.{(.hex (os.urandom 8))}{_TEMP-SUFFIX}"))
@@ -2209,7 +2215,34 @@
     (except [BaseException]
       (_remove-quietly tmp)
       (raise)))
-  (return True))
+  (.append made path)
+  (_account-gone gone made dropped))
+
+(def _exposed-files [path]
+  "The links and .py files a backend may know at or below path, a view
+   entry about to go: what a view directory holds, or what a directory
+   link there shows of its target, spelled below path (no link inside is
+   followed); a link or .py file at path itself."
+  (if (not (osp.isdir path))
+      (return (ife (or (osp.islink path) (.endswith path ".py")) [path] [])))
+  (= found [])
+  (for [dirpath dirnames filenames] in (os.walk path :followlinks False)
+    (for name in (+ dirnames filenames)
+      (= inner (osp.join dirpath name))
+      (if (or (osp.islink inner) (and (.endswith name ".py") (osp.isfile inner)))
+          (.append found inner))))
+  (return found))
+
+(def _account-gone [gone made dropped]
+  "Report each path of gone (_exposed-files of a view entry that went) to
+   made when a file stands there again (another one: the real module, not
+   the old shadow or link), else to dropped, so a backend can be told of
+   each.  A path already in made stays there once."
+  (for inner in gone
+    (if (osp.lexists inner)
+        (if (not-in inner made)
+            (.append made inner))
+        (.append dropped inner))))
 
 (def _remove-quietly [path]
   (try
@@ -2233,14 +2266,17 @@
             (return False))))
   (return (_regular-file-p path)))
 
-(def _real-view-dir [root directory]
+(def _real-view-dir [root directory gone]
   "Make directory, under root, a real directory: a symlink or file standing
    for one of its components below root (a package overlay linked a
    directory that now holds .lpy) is removed first, since a shadow written
    under it would land in the project itself.  _write-shadows calls it only
    right before writing a shadow, so a directory link stays while nothing is
-   written under it; _overlay-package for the directories it overlays.
-   OSError when directory leaves root (_check-in-root)."
+   written under it; _overlay-package for the directories it overlays,
+   _mirror-py-files for the directory it mirrors into.  What a removed entry
+   showed (_exposed-files) is appended to gone, which the sweep reports
+   once its writes are done (_account-gone).  OSError when directory leaves
+   root (_check-in-root)."
   (= current root)
   (= rel (osp.relpath directory root))
   (if (!= rel os.curdir)
@@ -2250,6 +2286,7 @@
         (if (or (osp.islink current)
                 (and (osp.lexists current) (not (osp.isdir current))))
             (do (_check-in-root root parent)
+                (.extend gone (_exposed-files current))
                 (os.remove current)))))
   (_check-in-root root directory)
   (os.makedirs directory :exist-ok True))
@@ -2756,34 +2793,78 @@
   (return (any ((osp.isfile (osp.join directory name))
                 for name in (, "__init__.py" "__init__.pyi")))))
 
-(def _mirror-py-files [project-root root view-base directory shadows links reserved]
-  "Link the modules of directory, an import root with a shadow, into the
-   view beside its shadows (view-base, the view directory project-root
+(def _loop-link-p [directory target]
+  "Whether target, an entry of directory, leads to directory itself or a
+   directory above it (proj/up -> ..), so its tree holds the link again:
+   never linked into the view, as project-sources never enters one,
+   because a backend walking the view (pyrefly) follows it until the file
+   system loop stops it."
+  (return (below-p (osp.realpath directory) (osp.realpath target))))
+
+(def _holding-entries [view-dir paths]
+  "The entries of view-dir that are or hold one of paths."
+  (= entries (set))
+  (for kept in paths
+    (= rel (osp.relpath kept view-dir))
+    (if (not (or (== rel os.curdir) (== rel os.pardir)
+                 (.startswith rel (+ os.pardir os.sep))))
+        (.add entries (osp.join view-dir (sub (.split rel os.sep) 0)))))
+  (return entries))
+
+(def _mirror-py-files [project-root root view-base directory shadows links reserved
+                       mirrored made dropped gone]
+  "Link the modules of directory, an import root with a shadow or an open
+   document's first search dir (a new script directory's first buffer, not
+   yet saved, has no shadow), into the view beside its shadows, so a
+   backend's lookup beside the view file finds them (view-base, the view directory project-root
    maps to: the view root for the project, an outside-view-dir for an
    outside dir; every write is checked against root, the view root itself,
    so a link swapped in anywhere below it stops it): each real .py and .pyi file as a file link, each
-   regular package (_regular-package-p) as one directory link, so the
-   backend analyses them as view modules, under the view's config, and they
-   see the shadows.  Left out: a view directory this sweep needs real, one
-   holding a shadow or a link of it (a package overlaid around a shadow,
-   _overlay-package, which runs first; a stale view directory of a package
-   that lost its last .lpy is replaced by the link), a .py that a shadow
-   replaces (its .lpy wins on import), _pruned-p directories and the view's
-   own files (reserved, _view-own-files).  A namespace package (no __init__) or an
-   extension module is not linked, nor is a regular package holding a
-   nested import root's shadow (pkg/sub/x.lpy with no pkg/sub/__init__),
-   whose view directory is real but holds no __init__: the import root is
-   no package, so each still resolves on the real path.  Each link made or
-   kept is added to links; a failure is logged and skipped."
+   subdirectory, a regular package or a namespace portion, as one directory
+   link, so the backend analyses them as view modules, under the view's
+   config, and they see the shadows; and a backend that searches a script's
+   directory only beside its view file (ty) finds every one of them, as
+   `python script` finds them on sys.path[0].  Left out: a view directory
+   this sweep needs real, one holding a shadow or a link of it (a package
+   or namespace portion overlaid around a shadow, _overlay-package, which
+   runs first; a stale view directory of a package that lost its last .lpy
+   is replaced by the link), a namespace portion that is or holds a
+   directory this sweep mirrors into (mirrored, the view directories of the
+   import roots and open documents' search dirs mirrored) or a view's own
+   file (the nested pyrefly.toml of an open script directory with no shadow
+   yet): its view directory stays real, filled by its own mirror when it
+   is mirrored, else its modules resolve on the real path; a .py that a shadow replaces (its .lpy wins on
+   import), _pruned-p directories, a link to directory or one above it
+   (_loop-link-p) and the view's own files (reserved, _view-own-files).  A
+   regular package in that place is still linked (the
+   directory inside it is reached through the link, below).  An extension module is not linked, nor is a regular
+   package holding a nested import root's shadow (pkg/sub/x.lpy with no
+   pkg/sub/__init__), whose view directory is real but holds no __init__:
+   the import root is no package, so each still resolves on the real path.  A directory whose
+   view directory is or lies below a directory link of this sweep (a script
+   directory inside a linked package) is reached through that link and
+   left alone.  Each link made or kept is added to links, made and dropped
+   collect what _link-if-changed reports, and gone what _real-view-dir
+   removed (a link an earlier sweep made at view-dir or above it); a
+   failure is logged and skipped."
   (= view-dir (_view-dir project-root view-base directory))
   (if (is view-dir None)
       (return))
-  ;; The entries of view-dir that hold a shadow or link of this sweep.
-  (= needed (set))
-  (for kept in (+ (list shadows) (list links))
-    (= rel (osp.relpath kept view-dir))
-    (if (and (in os.sep rel) (not (.startswith rel (+ os.pardir os.sep))))
-        (.add needed (osp.join view-dir (sub (.split rel os.sep) 0)))))
+  (= above view-dir)
+  (while (and (!= above root) (below-p above root))
+    (if (in above links)
+        (return))
+    (= above (osp.dirname above)))
+  ;; A link an earlier sweep made there (the namespace portion scripts/,
+  ;; linked whole before a script of it was open) goes: links written
+  ;; through it would land in the project.
+  (try
+    (_real-view-dir root view-dir gone)
+    (except [OSError as e]
+      (.warning logger "lispython view: cannot mirror %s: %s" directory e)
+      (return)))
+  (= needed (_holding-entries view-dir (+ (list shadows) (list links))))
+  (= own-dirs (_holding-entries view-dir (+ (list reserved) (list mirrored))))
   (try
     (= entries (sorted (os.listdir directory)))
     (except [OSError]
@@ -2794,12 +2875,13 @@
     (if (or (in path shadows) (in path links) (in path reserved) (in path needed))
         (continue))
     (if (osp.isdir target)
-        (if (or (_pruned-p directory name) (not (_regular-package-p target)))
+        (if (or (_pruned-p directory name) (_loop-link-p directory target)
+                (and (in path own-dirs) (not (_regular-package-p target))))
             (continue))
         (if (not (and (.endswith name (, ".py" ".pyi")) (osp.isfile target)))
             (continue)))
     (try
-      (_link-if-changed root path target)
+      (_link-if-changed root path target made dropped)
       (.add links path)
       (except [OSError as e]
         (.warning logger "lispython view: cannot link %s: %s" path e)))))
@@ -2825,7 +2907,7 @@
   (return top))
 
 (def _overlay-package [project-root root view-base package source-dirs shadows links
-                       reserved]
+                       reserved made dropped gone]
   "Mirror the package directory package into the view whole, at its place
    below view-base, the view directory project-root maps to, every write
    checked against root, the view root itself (_mirror-py-files).  Its view
@@ -2836,15 +2918,17 @@
    linked: a file (.py, .pyi stub, py.typed, extension module, data) as a
    file link, a subdirectory with no .lpy at any depth as one directory
    link, never walked.  Left out: .lpy files, a .py that a shadow replaces
-   (its .lpy wins on import), _pruned-p directories, and the view's own
-   files (reserved, _view-own-files).  Each link made or kept is added to
-   links; a failure is logged and skipped."
+   (its .lpy wins on import), _pruned-p directories, a link to a directory
+   on the way (_loop-link-p), and the view's own files (reserved,
+   _view-own-files).  Each link made or kept is added to links, made and
+   dropped collect what _link-if-changed reports, and gone what
+   _real-view-dir removed; a failure is logged and skipped."
   (= stack [package])
   (while stack
     (= directory (.pop stack))
     (= view-dir (_view-dir project-root view-base directory))
     (try
-      (_real-view-dir root view-dir)
+      (_real-view-dir root view-dir gone)
       (= entries (sorted (os.listdir directory)))
       (except [OSError as e]
         (.warning logger "lispython view: cannot mirror %s: %s" directory e)
@@ -2859,13 +2943,13 @@
 
         (or (in path shadows) (in path links) (in path reserved)
             (ife dir-p
-                 (_pruned-p directory name)
+                 (or (_pruned-p directory name) (_loop-link-p directory target))
                  (or (.endswith name ".lpy") (not (osp.isfile target)))))
         (pass)
 
         True
         (try
-          (_link-if-changed root path target)
+          (_link-if-changed root path target made dropped)
           (.add links path)
           (except [OSError as e]
             (.warning logger "lispython view: cannot link %s: %s" path e)))))))
@@ -3057,12 +3141,16 @@
 (class ShadowSweep []
   "What one write-shadows sweep did: shadows, the sorted shadow paths;
    written, the sorted shadows whose text it wrote; removed, the sorted
-   links and .py files it removed (_sweep-orphans), so a backend can be
-   told of every file that changed."
-  (def __init__ [self shadows written removed]
+   links and .py files it removed (_sweep-orphans, and those of a view
+   directory a link replaced, _link-if-changed); made, the sorted links it
+   made or retargeted and the files a replacing link put back in place of
+   that directory's (_mirror-py-files, _overlay-package), so a backend can
+   be told of every file that changed."
+  (def __init__ [self shadows written removed made]
     (= self.shadows shadows)
     (= self.written written)
-    (= self.removed removed)))
+    (= self.removed removed)
+    (= self.made made)))
 
 (def shadow-module-names [project-root lpy-path]
   "The module-names a shadow of lpy-path compiles under in project-root's
@@ -3074,11 +3162,13 @@
    has no shared roots and would compile it to another text."
   (return (module-names lpy-path :project-root project-root)))
 
-(def _shadow-source [root manifest macro-epoch lpy-path shadow names shadows written]
+(def _shadow-source [root manifest macro-epoch lpy-path shadow names shadows written
+                     gone]
   "Bring the shadow at shadow, in view root root, of the source lpy-path,
    of module-names names, up to date for _write-shadows: kept when the
    manifest's entry still holds (same stamp, names and macro epoch), else
-   compiled and written when its text changed (written gets it); added to
+   compiled and written when its text changed (written gets it, gone what
+   a link removed on the way showed, _real-view-dir); added to
    shadows (shadow -> lpy-path) when it is current, its entry stored in the
    manifest when the source compiled or failed to."
   (try
@@ -3110,7 +3200,7 @@
                                 :search-dirs (sub names 3)))
     (= view compiled.view)
     (if (is-not view None)
-        (do (_real-view-dir root (osp.dirname shadow))
+        (do (_real-view-dir root (osp.dirname shadow) gone)
             (if (_write-if-changed root shadow view.text)
                 (.append written shadow))
             (= (sub shadows shadow) lpy-path)))
@@ -3197,6 +3287,9 @@
         (del (sub manifest.sources path))))
   (= shadows {})
   (= written [])
+  ;; What every view entry _real-view-dir removed showed, reported once the
+  ;; sweep's writes and removals are done (_account-gone).
+  (= gone [])
   ;; lpy path -> its shadow; a file under two outside dirs (/out and
   ;; /out/sub) has one, since outside-view-dir derives from the path alone.
   (= shadow-of {})
@@ -3205,7 +3298,7 @@
       (if (not-in lpy-path shadow-of)
           (do (= (sub shadow-of lpy-path) (view-path base-root base-view lpy-path))
               (_shadow-source root manifest macro-epoch lpy-path (sub shadow-of lpy-path)
-                              (sub names-of lpy-path) shadows written)))))
+                              (sub names-of lpy-path) shadows written gone)))))
   (= [manifest.environments manifest.file-environments]
      (_environments project-root
                     (+ [(, lpy-path (sub names-of lpy-path)) for lpy-path in (.values shadows)]
@@ -3214,6 +3307,8 @@
                     spellings))
   (= reserved (_view-own-files project-root root manifest.environments))
   (= links (set))
+  (= made [])
+  (= dropped [])
   ;; Each base (the project, then each outside dir) overlays its packages
   ;; and mirrors its import roots into its own view directory, every write
   ;; checked against the view root itself: checked against the outside
@@ -3232,22 +3327,39 @@
       (.add module-dirs import-root)
       (if (!= directory import-root)
           (.add packages (_top-package base-root import-root directory))))
+    ;; An open document's first search dir too (a script's own directory,
+    ;; a module's import root), shadow or not: the first buffer of a new
+    ;; script directory, not yet saved, has no shadow, and a backend that
+    ;; finds a script's siblings beside its view file (ty's per-directory
+    ;; lookup, write-ty-config) needs them linked there.
+    (if (== base-root project-root)
+        (for lpy-path in open-paths
+          (.add module-dirs (sub (sub (sub names-of lpy-path) 3) 0))))
     (if (not module-dirs)
         (continue))
     (if (!= base-view root)
         (try
-          (_real-view-dir root base-view)
+          (_real-view-dir root base-view gone)
           (except [OSError as e]
             (.warning logger "lispython view: cannot mirror %s: %s" base-root e)
             (continue))))
     (= source-dirs (_source-dirs base-root found))
     (for package in (sorted packages)
       (_overlay-package base-root root base-view package source-dirs shadows links
-                        reserved))
+                        reserved made dropped gone))
+    ;; Kept real: a namespace portion holding one of them (scripts/ under
+    ;; a project-root script) would otherwise be linked whole by its parent's
+    ;; mirror, and its own mirror could write nothing there.
+    (= mirrored (- (set [(_view-dir base-root base-view directory)
+                         for directory in module-dirs])
+                   (set [None])))
     (for directory in (sorted module-dirs)
-      (_mirror-py-files base-root root base-view directory shadows links reserved)))
-  (= removed (_sweep-orphans root shadows links))
-  (return (ShadowSweep (sorted shadows) (sorted written) (sorted removed))))
+      (_mirror-py-files base-root root base-view directory shadows links reserved
+                        mirrored made dropped gone)))
+  (= removed (+ dropped (_sweep-orphans root shadows links)))
+  (_account-gone gone made removed)
+  (return (ShadowSweep (sorted shadows) (sorted written) (sorted (set removed))
+                       (sorted (set made)))))
 
 ;; The project's rule settings the view root's config takes over: these,
 ;; typeCheckingMode and every report* rule.  Never a path setting (include,
@@ -3369,7 +3481,8 @@
    namespace packages, its extension modules and, whole, a package of it
    that holds a nested import root (_mirror-py-files links every other
    module of an import root into the view); then the project's .venv
-   site-packages.  The one search-path list of every backend's config.  A
+   site-packages.  The one search-path list of every backend's config
+   (pyright's extraPaths, pyrefly's search-path, ty's root).  A
    search dir that is no shared root (a script directory: scripts/ at the
    top level, or src/pkg/my-res, which no import can name) is so searched
    only by the modules that search it, as `lpy` puts it on sys.path only
@@ -3712,7 +3825,7 @@
    list: a root-level script linked out of the project gets the default list,
    a link beside plain scripts takes theirs, a directory of only link scripts
    takes the first link's, which is wrong for any link that searches
-   elsewhere; each is a false unresolved import under pyrefly only (the
+   elsewhere; each is a false unresolved import under pyrefly and ty only (the
    backend's analysis alone: the link script's own lispython compile still
    searches its own directories).  No config shape fixes it (a directory has
    one list, and a union of runs is forbidden).  When
@@ -3835,26 +3948,37 @@
 (def write-ty-config [project-root view-root :environments None
                       :file-environments None :check-types True]
   "Write view-root's ty.toml when it changed: the environment of the view
-   root's interpreter (ViewRoot.python, else this process's) as python, no
-   first-party root (root = [], so the view root is not one and ty searches
-   exactly the search paths, then the interpreter's site-packages and the
-   stdlib), the default search paths (_search-paths, as extra-paths), and
-   the project's rule severities (_project-ty-rules); check-types false
-   writes only all = \"ignore\".  environments and file-environments are
-   unused: ty has no per-directory or per-file search environment
-   ([[overrides]] takes only rules, a nested ty.toml is not read), so every
-   module gets the default list and a script's sibling import or a search
-   dir such as src/pkg/my-res may be a false unresolved import under ty
-   (its documented limit; test_ty_has_no_per_directory_search_path fails
-   once a release supports one).  A view root that overlaps the project is
-   a ValueError; the write holds the view root's lock.  Returns the path."
+   root's interpreter (ViewRoot.python, else this process's) as python;
+   every default search path (_search-paths) as root, in its order (the
+   view counterparts, then the real directories, then the project's .venv
+   site-packages), with no extra-paths; and the project's rule severities
+   (_project-ty-rules); check-types false writes only all = \"ignore\".
+   The paths are roots because ty's own per-directory lookup, which
+   resolves a script's import from the script's directory and then each
+   directory above it once the normal search failed, applies only to a
+   file under a root and under no extra-path; and none is an extra-path
+   because ty searches extra-paths before every root, so a real directory
+   there would beat its view shadow and a site-packages module (a wheel's
+   top-level utils) the project's own, which `python` searches first.
+   environments and file-environments are unused: ty has no per-directory
+   or per-file search list ([[overrides]] takes only rules, a nested
+   ty.toml of a plain directory is not read), so a script searches the
+   default list, then its own directory upwards.  Where that differs from
+   Python's run (card TASK-1737): a script's sibling module loses to a
+   module of the same name in a search path, where `python script` puts
+   the script's directory first on sys.path; a file in a subdirectory of
+   a script directory resolves its ancestors' modules, which its run never
+   searches; and a file-link script searches the directory of its link,
+   not of its real file (basedpyright gives each its own list).  A view
+   root that overlaps the project is a ValueError; the write holds the
+   view root's lock.  Returns the path."
   (_refuse-overlap project-root view-root)
   (= project-root (osp.abspath project-root))
   (= root (osp.abspath (os.fspath view-root)))
   (= environment {"python" (getattr view-root "python" sys.executable)
-                  "root" []
-                  "extra-paths" (_search-paths project-root root
-                                               (default-search-dirs project-root))})
+                  "root" (_search-paths project-root root
+                                        (default-search-dirs project-root))
+                  "extra-paths" []})
   ;; Every server of the project shares the view root: two run with
   ;; different pythonDiagnostics, the last to write decides its checking.
   (= rules (ife check-types (_project-ty-rules project-root) {"all" "ignore"}))
