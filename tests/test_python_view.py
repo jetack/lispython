@@ -1919,6 +1919,57 @@ class TestShadows:
         assert os.readlink(view_scripts / "sibling.py") == str(scripts / "sibling.py")
         assert os.readlink(view_scripts / "helpers") == str(scripts / "helpers")
 
+    def test_a_link_to_a_directory_on_the_way_is_never_linked(self, tmp_path):
+        # Defect: proj/up -> .. (or scripts/back -> the project root) is
+        # linked into the view as a namespace portion, and pyrefly's walk of
+        # the view follows it through the whole parent tree until the file
+        # system loop stops it.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= m 1)")
+        scripts = project / "scripts"
+        self.write(scripts / "sibling.py", "X = 1")
+        (project / "up").symlink_to("..")
+        (project / "itself").symlink_to(".")
+        (scripts / "back").symlink_to(project)
+        (scripts / "loop").symlink_to(scripts)
+        (project / "lib").mkdir()
+        (scripts / "lib").symlink_to(project / "lib")
+        pv.write_shadows(
+            str(project),
+            str(root),
+            manifest=pv.ShadowManifest(),
+            open_paths=[str(scripts / "y.lpy")],
+        )
+        for name in ["up", "itself", "scripts/back", "scripts/loop"]:
+            assert not os.path.lexists(root / name)
+        # A link elsewhere in the project is a namespace portion like any.
+        assert os.readlink(root / "scripts" / "lib") == str(scripts / "lib")
+        assert os.readlink(root / "lib") == str(project / "lib")
+
+    def test_what_a_replaced_directory_link_showed_is_reported(self, tmp_path):
+        # Defect: the link to scripts/ an earlier sweep made is removed when
+        # scripts/y.lpy opens, and neither what is linked again in its place
+        # nor what is not (a hidden directory's module) is reported, so the
+        # backend keeps a file the view no longer has.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= m 1)")
+        scripts = project / "scripts"
+        self.write(scripts / "sibling.py", "X = 1")
+        self.write(scripts / ".cache" / "h.py", "h = 1")
+        manifest = pv.ShadowManifest()
+        pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert os.readlink(root / "scripts") == str(scripts)
+        sweep = pv.write_shadows(
+            str(project),
+            str(root),
+            manifest=manifest,
+            open_paths=[str(scripts / "y.lpy")],
+        )
+        view_scripts = root / "scripts"
+        assert str(view_scripts / ".cache" / "h.py") in sweep.removed
+        assert str(view_scripts / "sibling.py") in sweep.made
+        assert str(view_scripts / "sibling.py") not in sweep.removed
+
     def test_a_package_that_lost_its_last_lpy_is_linked_at_once(self, tmp_path):
         # Defect: the package's view directory from the sweep before, still
         # real, is taken for one this sweep needs, so it is not linked, and
@@ -2695,8 +2746,8 @@ class TestShadows:
                 found = [p for p in found if not p.endswith("y.lpy")]
             return found
 
-        def slow_dir(root, directory):
-            real_dir(root, directory)
+        def slow_dir(root, directory, gone):
+            real_dir(root, directory, gone)
             util = directory.endswith(os.path.join("pkg", "util"))
             fresh = threading.current_thread().name == "fresh"
             if fresh and util and not paused.is_set():
@@ -2741,8 +2792,8 @@ class TestShadows:
         util, view_util = project / "pkg" / "util", str(root / "pkg" / "util")
         real_dir = pv._real_view_dir
 
-        def foreign(root, directory):
-            real_dir(root, directory)
+        def foreign(root, directory, gone):
+            real_dir(root, directory, gone)
             if directory == view_util:
                 shutil.rmtree(directory)
                 os.symlink(util, directory)

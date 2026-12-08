@@ -2970,8 +2970,8 @@ def test_an_outside_package_overlay_never_writes_through_a_swapped_link(
     victim = tmp_path / "victim"
     real_view_dir = pv._real_view_dir
 
-    def swapping(root, directory):
-        real_view_dir(root, directory)
+    def swapping(root, directory, gone):
+        real_view_dir(root, directory, gone)
         # _write-shadows' own call for the base, after both shadows: swap
         # .outside for a link to a copy of it elsewhere.
         if directory == str(outside_view) and (outside_view / "t.py").exists():
