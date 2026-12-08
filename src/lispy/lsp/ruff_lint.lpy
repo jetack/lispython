@@ -24,6 +24,16 @@
 ;; F841 and B007 every backend already reports.
 (= RULES (, "F401" "F811" "B006"))
 
+;; The rules that judge a name by its uses.  A failed top-level form is left
+;; out of the view, so a name used only there would look unused (F401) or
+;; redefined while unused (F811): while a form fails they are not reported.
+;; B006 reads one def alone and stays.
+(= USE-RULES (frozenset ["F401" "F811"]))
+
+;; The project config files ruff reads (server.lpy watches them, so an edit
+;; republishes the open documents' findings).
+(= CONFIG-FILES (, "pyproject.toml" "ruff.toml" ".ruff.toml"))
+
 ;; The rules ruff's own server tags DiagnosticTag.Unnecessary (greyed).
 (= UNNECESSARY-RULES (frozenset ["F401"]))
 
@@ -140,14 +150,17 @@
       (return f"{head} from line {(sub (list lpy-lines) 0)}{tail}"))
   (return (+ head tail)))
 
-(def lint [view source path]
+(def lint [view source path :failed False]
   "The Findings of RULES on view, the full PythonView of the .lpy source
    (ruff-findings, linted as path), each placed exactly on the token it
    marks (lpy-diagnostic-range, as a tagged hint: a finding inside a
    macro's output never lands on the macro call, since that marks code
    that is the user's), less those a ; noqa on its .lpy line or the
-   file's ; ruff: noqa names.  A finding that maps nowhere is dropped."
-  (= found (ruff-findings view.text path))
+   file's ; ruff: noqa names.  A finding that maps nowhere is dropped.
+   failed: a top-level form failed to compile, so the view lacks it
+   (compile-buffer) and USE-RULES are left out."
+  (= found [finding for finding in (ruff-findings view.text path)
+            if (not (and failed (in (sub finding "code") USE-RULES)))])
   (if (not found)
       (return (list)))
   (= line-rules (comment-directives source NOQA))

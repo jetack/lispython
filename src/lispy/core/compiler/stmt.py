@@ -165,8 +165,11 @@ def import_aliases(names, form, from_p=False):
             alias.asname = binding_name(asname)
             # The alias spans `name as asname`, as CPython's does, so a
             # diagnostic on the bound asname (an unused import) maps onto it.
+            # Only when both are spelled in the source: a part a macro made
+            # took the call's span (lent_position), whose end is the call's.
             end = (asname.end_lineno, asname.end_col_offset)
-            if None not in end and end > (n.lineno, n.col_offset):
+            spelled = not (n.lent_position or asname.lent_position)
+            if spelled and None not in end and end > (n.lineno, n.col_offset):
                 alias.end_lineno, alias.end_col_offset = end
         elif checked:
             # Unaliased, the import binds the name, or a module path's first

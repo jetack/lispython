@@ -2,14 +2,17 @@
 publish in server.lpy), with the real ruff of the dev extra."""
 
 import asyncio
+import fnmatch
 import importlib
 import re
 from types import SimpleNamespace
 
 import pytest
+from lsprotocol import types as lsp
 
 import lispy  # noqa: F401  (registers the .lpy importer)
 from lispy.core.compiler import features
+from tests import test_lsp_diagnostics
 from tests.test_lsp_backend import run_bounded
 from tests.test_lsp_diagnostics import (
     Editor,
@@ -86,6 +89,21 @@ def test_an_alias_spelled_as_its_name_marks_the_right_token(tmp_path):
         view, src, (1, start), (1, start + len("nonexistent")), False
     )
     assert name == ((1, 8), (1, 19))
+
+
+def test_a_macro_made_alias_keeps_the_names_span(tmp_path):
+    # Defect: an alias a macro wrote took the call's span, so the import's
+    # span ran on to the call's closing paren, and a diagnostic on the
+    # imported module (unresolved) underlined `json)`.
+    src = "(defmacro imp [m] (return `(import ~m as alias)))\n(imp json)\n"
+    view = pv.compile_view(src)
+    line = view.text.count("\n", 0, view.text.index("import json")) + 1
+    start = view.text.split("\n")[line - 1].index("json")
+    end = start + len("json as alias")
+    assert pv.lpy_diagnostic_range(view, src, (line, start), (line, end), False) == (
+        (2, 5),
+        (2, 9),
+    )
 
 
 @pytest.mark.skipif(
@@ -176,9 +194,9 @@ def test_the_projects_per_file_ignores_apply(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def ruff_published(tmp_path, monkeypatch, options):
-    """Ruff's diagnostics published for an unused import, with the backend
-    off and initializationOptions options."""
+def served(tmp_path, monkeypatch, options):
+    """(editor, project): the server over a project of its own, with the
+    backend off and initializationOptions options."""
     project = tmp_path / "project"
     project.mkdir(parents=True)
     folder = SimpleNamespace(uri=project.as_uri())
@@ -186,14 +204,69 @@ def ruff_published(tmp_path, monkeypatch, options):
     backends.configure({"backend": "off", **options})
     monkeypatch.setattr(server, "backends", backends)
     fresh_server_state(monkeypatch)
-    editor = Editor((project / "main.lpy").as_uri())
+    return Editor((project / "main.lpy").as_uri()), project
+
+
+def ruff_of(diagnostics):
+    return [d for d in diagnostics if d.source == "ruff"]
+
+
+def ruff_published(tmp_path, monkeypatch, options, source="(import os)\n"):
+    """Ruff's diagnostics published for source (an unused import), with the
+    backend off and initializationOptions options."""
+    editor, _ = served(tmp_path, monkeypatch, options)
 
     async def scenario():
-        editor.open("(import os)\n")
+        editor.open(source)
         await until(lambda: editor.published)
 
     run_bounded(scenario())
-    return [d for d in editor.published[-1] if d.source == "ruff"]
+    return ruff_of(editor.published[-1])
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(import os)\n(print (os.getcwd) (return))\n(def g [:x []] (return x))\n",
+        "(def f [] 1)\n(print (f) (return))\n(def f [] 2)\n"
+        "(def g [:x []] (return x))\n",
+    ],
+    ids=["unused", "redefined"],
+)
+def test_a_failed_form_reports_no_use_findings(tmp_path, monkeypatch, source):
+    # Defect: a form that fails to compile is left out of the view, so a
+    # name used only there reads as unused (F401) or redefined while unused
+    # (F811). B006 does not depend on uses and stays.
+    found = ruff_published(tmp_path, monkeypatch, {}, source)
+    assert [d.code for d in found] == ["B006"]
+
+
+def test_a_ruff_config_edit_republishes_the_open_documents(tmp_path, monkeypatch):
+    # Defects: the ruff config files are not watched (or only for create
+    # and delete), so an edit of one leaves every open document's findings
+    # stale until the document itself changes.
+    able = test_lsp_diagnostics.Registering(True)
+    server.on_initialized(able, None)
+    [registration] = able.requests[0].registrations
+    for name in ["pyproject.toml", "ruff.toml", ".ruff.toml"]:
+        assert any(
+            fnmatch.fnmatch("proj/" + name, w.glob_pattern)
+            and w.kind & lsp.WatchKind.Change
+            for w in registration.register_options.watchers
+        )
+    editor, project = served(tmp_path, monkeypatch, {})
+
+    async def scenario():
+        editor.open("(import os)\n")
+        await until(lambda: editor.published and ruff_of(editor.published[-1]))
+        count = len(editor.published)
+        config = project / "pyproject.toml"
+        config.write_text('[tool.ruff.lint.per-file-ignores]\n"*.lpy" = ["F401"]\n')
+        test_lsp_diagnostics.files_changed(editor, config, lsp.FileChangeType.Changed)
+        await until(lambda: len(editor.published) > count)
+
+    run_bounded(scenario())
+    assert ruff_of(editor.published[-1]) == []
 
 
 def test_findings_are_published_with_the_backend_off(tmp_path, monkeypatch):

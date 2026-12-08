@@ -1190,7 +1190,8 @@
   ;; about 10 ms that runs no user macro, so to-thread (a shared worker) is
   ;; safe, unlike a compile (compile-or-give-up).
   (= lint (ife (and (is-not run.view None) backends.ruff-diagnostics)
-               (asyncio.ensure-future (asyncio.to-thread ruff-diagnostics doc run.view))
+               (asyncio.ensure-future (asyncio.to-thread ruff-diagnostics doc run.view
+                                                         :failed (bool compiled.failures)))
                None))
   (if (and (is-not run.view None)
            (.document-changed backends doc.uri doc.source run.view))
@@ -1280,13 +1281,20 @@
    the unfinished run's recompile and refresh (publish-diagnostics).  A
    refresh run starts no refresh-outdated, which is not needed here since
    every open document is published anyway."
+  (.files-changed backends (republish-runs ls)))
+
+(def republish-runs [ls]
+  "Publish every open document again as a refresh run (a version already
+   compiled under the same naming finds its view cached) and return their
+   uris: republish-open-documents, and alone after a ruff config edit,
+   which changes only Ruff's findings."
   (= uris (list DIAGNOSTIC-RUNS))
   (for uri in uris
     (try
       (publish-diagnostics ls uri :refresh True)
       (except [Exception]
         (.exception logger "lispython LSP: cannot republish %s" uri))))
-  (.files-changed backends uris))
+  (return uris))
 
 (async-def wait-backend-diagnostics [run]
   "Wait until the backend's diagnostics for run's view are known, at most
@@ -1726,6 +1734,11 @@
   (= kind (| lsp.WatchKind.Create lsp.WatchKind.Delete))
   (= watchers [(lsp.FileSystemWatcher :glob-pattern glob :kind kind)
                for glob in (watched-file-globs)])
+  ;; Ruff's config files, whose content does matter: an edit changes the
+  ;; findings of every open document (did-change-watched-files).
+  (.extend watchers [(lsp.FileSystemWatcher :glob-pattern f"**/{name}"
+                                            :kind (| kind lsp.WatchKind.Change))
+                     for name in ruff-lint.CONFIG-FILES])
   (= options (lsp.DidChangeWatchedFilesRegistrationOptions :watchers watchers))
   (= registration (lsp.Registration :id "lispython-module-files"
                                     :method lsp.WORKSPACE_DID_CHANGE_WATCHED_FILES
@@ -1808,8 +1821,11 @@
    pruned directory, judged by spelling below the workspace folder
    (project-place: a file behind a link into src included, a .venv
    install never), every open document is published again.  A change of
-   content never matters."
+   content matters only for a ruff config file (ruff_lint.CONFIG-FILES):
+   one created, changed or deleted publishes every open document again,
+   so its Ruff findings follow the config."
   (= renamed False)
+  (= ruff-config False)
   (= projects (set))
   (= suffixes (tuple (finder-suffixes)))
   ;; One pass per (type, uri): a client matching a file by two watch
@@ -1818,9 +1834,11 @@
   (for change in params.changes
     (.setdefault changes (, change.type change.uri) change))
   (for change in (.values changes)
+    (= path (uri-to-path change.uri))
+    (if (in (osp.basename path) ruff-lint.CONFIG-FILES)
+        (= ruff-config True))
     (if (not-in change.type (, lsp.FileChangeType.Created lsp.FileChangeType.Deleted))
         (continue))
-    (= path (uri-to-path change.uri))
     (try
       (if (.endswith path ".lpy")
           (reindex-watched-file change.uri path))
@@ -1838,8 +1856,10 @@
   (for project-root in (sorted projects)
     (if (refresh-src-layout project-root)
         (= renamed True)))
-  (if renamed
-      (republish-open-documents ls))))
+  (cond renamed
+        (republish-open-documents ls)
+        (and ruff-config backends.ruff-diagnostics)
+        (republish-runs ls))))
 
 (def reindex-folders [added removed]
   "Keep the workspace index to the folders: index every file of the added
@@ -3685,17 +3705,18 @@
                        [lsp.DiagnosticTag.Unnecessary]
                        None))))
 
-(def ruff-diagnostics [doc view]
+(def ruff-diagnostics [doc view :failed False]
   "Ruff's findings on view, the full view of doc (a snapshot), as the
-   editor's diagnostics (ruff_lint.lint, linted as doc's document-path);
-   [] when the lint fails (logged).  Run in a thread: it waits on ruff."
+   editor's diagnostics (ruff_lint.lint, linted as doc's document-path;
+   failed: a form of it failed to compile); [] when the lint fails
+   (logged).  Run in a thread: it waits on ruff."
   (try
     (= path (to-fs-path doc.uri))
     (if (is-not path None)
         (= path (document-path path (workspace-folders))))
     (= lines (source-lines doc.source))
     (return [(ruff-diagnostic doc lines finding)
-             for finding in (ruff-lint.lint view doc.source path)])
+             for finding in (ruff-lint.lint view doc.source path :failed failed)])
     (except [Exception]
       (.exception logger "lispython LSP: ruff lint failed for %s" doc.uri)
       (return (list)))))
