@@ -1279,7 +1279,7 @@ def test_a_kept_answer_drops_the_word_typed_now_from_the_local_list(
     assert "li" not in by_label(answer.items)
 
 
-@once
+@kept_answers
 @pytest.mark.parametrize(
     "first",
     [None, [], lsp.CompletionList(is_incomplete=True, items=[]), "failed"],
@@ -1440,7 +1440,7 @@ def test_a_cursor_view_sent_to_the_backend_drops_the_other_kept_answers(
     assert sent == 2
 
 
-@once
+@kept_answers
 def test_a_buffer_pushed_during_the_request_drops_its_answer(
     merged, backend_requests, answer_at, run_on_loop, real_backends, backend_project
 ):
