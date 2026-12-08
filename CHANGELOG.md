@@ -8,6 +8,19 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- LSP: Ruff lint findings on `.lpy` buffers, with the new `lsp-ruff` extra:
+  `F401` (unused import), `F811` (redefinition of an unused name) and `B006`
+  (mutable argument default), placed on the `.lpy` token, beside the
+  backend's diagnostics or with no backend. The project's ruff config applies
+  through the `.lpy` path (`per-file-ignores`, `exclude`); `; noqa`,
+  `; noqa: CODE` and `; ruff: noqa` suppress them; a finding in macro output
+  is dropped, and an unused import the backend already reports shows once.
+  The `ruffDiagnostics` initialization option set to `false` turns them off.
+- LSP: an unused aliased import (`(import numpy as np)`,
+  `(from m [a as b])`) is now reported on the alias by basedpyright and
+  pyrefly: the compiled `ast.alias` spans `name as asname`, as CPython's
+  does.
+
 - nREPL: stream evals and an `interrupt` op. An `eval` or `load-file` sent
   with `"stream": true` streams its output as `{"op": "out", "stdout": ...}`
   / `{"op": "out", "stderr": ...}` messages (in write order, promptly, with

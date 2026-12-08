@@ -1,0 +1,181 @@
+;; Ruff's lint findings on a .lpy buffer: `ruff check` runs over the
+;; buffer's full view (python_view.lpy: the compiled Python the backend
+;; sees) on stdin, under the .lpy's own path, and each finding is placed on
+;; the .lpy token it marks.  Which rules and why the mapping is exact only:
+;; the vault page "LSP Ruff Lint".  The server publishes the findings beside
+;; lispython's own and the backend's (server.lpy, finish-run, publish-run).
+
+(import collections)
+(import json)
+(import logging)
+(import re)
+(import subprocess)
+
+(from lispy.lsp.backend [scripts-binary])
+(from lispy.lsp.python-view [comment-directives directive-covers-p lpy-diagnostic-range])
+
+(= logger (logging.getLogger __name__))
+
+;; The rules lispython asks ruff for: the ones that find something in .lpy
+;; code that is the user's own, not the compiler's layout or a macro's
+;; output.  Left out: E/W/I/Q (the unparser's layout), F403/F405 (the
+;; backends resolve star imports, and quasiquote's generated constructors
+;; trip them), B018/B023 (macro output trips them), B905 (opinion).  F821,
+;; F841 and B007 every backend already reports.
+(= RULES (, "F401" "F811" "B006"))
+
+;; The rules that judge a name by its uses.  A failed top-level form is left
+;; out of the view, so a name used only there would look unused (F401) or
+;; redefined while unused (F811): while a form fails they are not reported.
+;; B006 reads one def alone and stays.
+(= USE-RULES (frozenset ["F401" "F811"]))
+
+;; The project config files ruff reads (server.lpy watches them, so an edit
+;; republishes the open documents' findings).
+(= CONFIG-FILES (, "pyproject.toml" "ruff.toml" ".ruff.toml"))
+
+;; The rules ruff's own server tags DiagnosticTag.Unnecessary (greyed).
+(= UNNECESSARY-RULES (frozenset ["F401"]))
+
+;; Rule -> the codes of the backend diagnostics that say the same thing; the
+;; server drops a finding when one of them lies on the same .lpy range
+;; (server.lpy, unduplicated-ruff), so the editor never shows a name twice.
+;; Read off what each backend publishes on the same buffer:
+;; - F401: basedpyright's reportUnusedImport and pyrefly's unused-import
+;;   hints sit on the very name ruff marks.  ty reports no unused import.
+;;   (On a module imported twice, basedpyright and ruff may mark different
+;;   copies; then both show, each on its own range.)
+;; - F811: none.  basedpyright's reportRedeclaration marks the first
+;;   definition ("obscured by a declaration of the same name"), ruff the
+;;   redefinition; pyrefly and ty report neither.
+;; - B006: no backend reports a mutable default.
+(= RUFF-DUPLICATES {"F401" (frozenset ["reportUnusedImport" "unused-import"])})
+
+(def duplicate-p [rule code]
+  "Whether a backend diagnostic of code says what ruff's rule does
+   (RUFF-DUPLICATES)."
+  (return (in code (.get RUFF-DUPLICATES rule (frozenset)))))
+
+;; Seconds one `ruff check` may take (about 10 ms on the largest view).
+(= RUFF-TIMEOUT 5)
+
+;; ; noqa (every rule) or ; noqa: F401, B006 on a .lpy line, and the file's
+;; ; ruff: noqa or ; ruff: noqa: F401, as ruff reads # noqa and # ruff: noqa
+;; in Python; group 1 is the rule list.  The view has no comments (unparse
+;; drops them), so ruff never sees these: the mapped findings are dropped
+;; here (comment-directives, the reader's own comments).  A colon with no
+;; rule list after it (; noqa:, ; ruff: noqa: invalid) matches nothing, so
+;; it suppresses nothing, as ruff keeps the findings then.
+(= _RULE-LIST "(?:\\s*:\\s*([A-Z]+[0-9]+(?:[\\s,]+[A-Z]+[0-9]+)*))?(?!\\w)(?!\\s*:)")
+(= NOQA (re.compile (+ "(?:^|;)\\s*(?i:noqa)" _RULE-LIST)))
+(= FILE-NOQA (re.compile (+ "(?:^|;)\\s*(?i:ruff)\\s*:\\s*(?i:noqa)" _RULE-LIST)))
+
+;; A finding placed on the .lpy: its rule code, message (Python spelling;
+;; the server respells it), ruff's url of the rule's page, and span, the
+;; ((line col) (line col)) .lpy range in code points.
+(= Finding (collections.namedtuple "Finding" ["code" "message" "url" "span"]))
+
+(def ruff-argv []
+  "The ruff of the LSP's own environment, as [binary], or None when it is
+   not installed: then there are no findings."
+  (= binary (scripts-binary "ruff"))
+  (return (ife (is binary None) None [binary])))
+
+(def ruff-findings [text path]
+  "ruff check's findings of RULES on the Python text, as ruff's JSON
+   objects, linted as the file at path (None: no file).  The path is how
+   ruff finds the project's config, so its per-file-ignores and exclude
+   apply (--force-exclude, as ruff's editor integrations pass); --select
+   overrides its own selection and ignore list, as a command-line --select
+   always does.  [] when ruff is not installed, fails or times out."
+  (= argv (ruff-argv))
+  (if (is argv None)
+      (return (list)))
+  ;; --no-fix: a project's fix = true would print the fixed text instead.
+  (= command [*argv "check" "--no-fix" "--force-exclude" "--select" (.join "," RULES)
+              "--output-format" "json"])
+  (if (is-not path None)
+      (.extend command ["--stdin-filename" path]))
+  (.append command "-")
+  (try
+    (= result (subprocess.run command :input text :capture-output True
+                              :encoding "utf-8" :errors "replace"
+                              :timeout RUFF-TIMEOUT))
+    (except [(, OSError subprocess.SubprocessError)]
+      (.warning logger "ruff lint: cannot run ruff on %s" path :exc-info True)
+      (return (list))))
+  ;; 0: no findings, 1: findings, anything else: ruff failed (a broken
+  ;; config, say), and says why on stderr.
+  (if (not-in result.returncode (, 0 1))
+      (do (.warning logger "ruff lint: ruff failed on %s: %s" path (.strip result.stderr))
+          (return (list))))
+  (try
+    (= found (json.loads result.stdout))
+    (except [ValueError]
+      (.warning logger "ruff lint: unreadable ruff output on %s" path)
+      (return (list))))
+  (return [f for f in found if (in (.get f "code") RULES)]))
+
+(def _position [location]
+  "A ruff JSON location (1-based row and column) as (line, col): 1-based
+   line, 0-based code-point column, lpy-diagnostic-range's."
+  (return (, (sub location "row") (- (sub location "column") 1))))
+
+;; F811's message names the first definition by its line in the view:
+;; Redefinition of unused `f` from line 6 (0.17 goes on: `f` redefined
+;; here).  Group 1 is the message up to the quoted name, group 2 the name,
+;; group 3 the line, group 4 the rest.
+(= _FROM-LINE (re.compile "^(.*?`([^`]+)`) from line (\\d+)(.*)$" re.DOTALL))
+
+(def _lpy-message [message view source]
+  "message with a line of the view it names (F811's from line N) as the
+   .lpy line of the name it quotes on that line, or with the clause
+   dropped when that is not one line: the name maps nowhere, or its
+   occurrences there map to several .lpy lines (from f import f, its
+   module and its binding on two lines), since ruff names no column."
+  (= m (.match _FROM-LINE message))
+  (if (is m None)
+      (return message))
+  (= [head name line tail] [(.group m 1) (.group m 2) (int (.group m 3)) (.group m 4)])
+  (if (or (< line 1) (> line (len view.lines)))
+      (return (+ head tail)))
+  (= lpy-lines (set))
+  (for word in (re.finditer (+ "(?<![\\w.])" (re.escape name) "(?!\\w)")
+                            (sub view.lines (- line 1)))
+    (= span (lpy-diagnostic-range view source (, line (.start word))
+                                  (, line (.end word)) True))
+    (if (is-not span None)
+        (.add lpy-lines (sub (sub span 0) 0))))
+  (if (== (len lpy-lines) 1)
+      (return f"{head} from line {(sub (list lpy-lines) 0)}{tail}"))
+  (return (+ head tail)))
+
+(def lint [view source path :failed False]
+  "The Findings of RULES on view, the full PythonView of the .lpy source
+   (ruff-findings, linted as path), each placed exactly on the token it
+   marks (lpy-diagnostic-range, as a tagged hint: a finding inside a
+   macro's output never lands on the macro call, since that marks code
+   that is the user's), less those a ; noqa on its .lpy line or the
+   file's ; ruff: noqa names.  A finding that maps nowhere is dropped.
+   failed: a top-level form failed to compile, so the view lacks it
+   (compile-buffer) and USE-RULES are left out."
+  (= found [finding for finding in (ruff-findings view.text path)
+            if (not (and failed (in (sub finding "code") USE-RULES)))])
+  (if (not found)
+      (return (list)))
+  (= line-rules (comment-directives source NOQA))
+  (= file-rules (list (.values (comment-directives source FILE-NOQA))))
+  (if (in None file-rules)
+      (return (list)))
+  (= file-ignored (frozenset (.union (set) *file-rules)))
+  (= result [])
+  (for finding in found
+    (= code (sub finding "code"))
+    (= span (lpy-diagnostic-range view source (_position (sub finding "location"))
+                                  (_position (sub finding "end_location")) True))
+    (if (or (is span None) (in code file-ignored)
+            (directive-covers-p line-rules (sub (sub span 0) 0) code))
+        (continue))
+    (.append result (Finding code (_lpy-message (sub finding "message") view source)
+                             (.get finding "url") span)))
+  (return result))

@@ -209,10 +209,17 @@
 (def suppression-comments [source tool]
   "Line (1-based) -> what a suppression comment of tool on it ignores in
    source: the frozenset of the rules ; tool: ignore[ruleA, ruleB] names,
-   or None for a bare ; tool: ignore, every rule.  Comments are the
+   or None for a bare ; tool: ignore, every rule (comment-directives)."
+  (return (comment-directives source (_suppression-pattern tool))))
+
+(def comment-directives [source pattern]
+  "Line (1-based) -> what the comment matching pattern on it names in
+   source: the frozenset of the rules pattern's group 1 lists (split at
+   commas and whitespace), or None when group 1 took no part (a bare
+   directive, every rule).  The one reader of directive comments (the
+   backends' suppression-comments, ruff_lint.lpy's noqa).  Comments are the
    reader's own (tokenize's comment tokens), so a ; in a string is none; a
    source the lexer cannot read keeps those before the failure."
-  (= pattern (_suppression-pattern tool))
   (try
     (= tokens (tokenize source :comments True))
     (except [Exception]
@@ -228,8 +235,16 @@
     (= (sub found (sub position "lineno"))
        (ife (is rules None)
             None
-            (frozenset (filter None (map str.strip (.split rules ",")))))))
+            (frozenset (filter None (re.split "[\\s,]+" rules))))))
   (return found))
+
+(def directive-covers-p [directives line code]
+  "Whether directives (comment-directives') name rule code on line: a bare
+   directive names every rule."
+  (if (not-in line directives)
+      (return False))
+  (= rules (sub directives line))
+  (return (or (is rules None) (in code rules))))
 
 ;; Every word read back from the source (the partial word at the cursor, a
 ;; word spelling a Python name) is the reader's (completion-word-span,
@@ -390,23 +405,34 @@
   (def range-spans [self start end]
     "(exact, spanning) for the generated range start..end, in one pass over
      the entries: exact, the narrowest .lpy span of the node entries (never
-     a name entry) whose generated span is exactly start..end; spanning, the
+     a name entry) whose generated span is exactly start..end, less a span
+     that an entry strictly holding the range shares: such a node took the
+     span of a form around it, as macro output takes the macro call's
+     (macro_expansion_nodes), so it marks no code of its own; spanning, the
      .lpy span of the innermost entry whose generated span holds the whole
      range (a name wins a tie).  Either is None when there is none."
-    (= exact None)
+    (= candidates [])
+    (= enclosing (set))
     (= spanning None)
     (for entry in self.entries
       (= [gen-start gen-end lpy-start lpy-end name-p] entry)
       (if (or (> gen-start start) (< gen-end end))
           (continue))
-      (if (and (not name-p) (== gen-start start) (== gen-end end)
-               (or (is exact None)
-                   (_narrower-p lpy-start lpy-end False (sub exact 0) (sub exact 1) False)))
-          (= exact (, lpy-start lpy-end)))
+      (if (and (== gen-start start) (== gen-end end))
+          (if (not name-p)
+              (.append candidates (, lpy-start lpy-end)))
+          (.add enclosing (, lpy-start lpy-end)))
       (if (or (is spanning None)
               (_narrower-p gen-start gen-end name-p
                            (sub spanning 0) (sub spanning 1) (sub spanning 4)))
           (= spanning entry)))
+    (= exact None)
+    (for candidate in candidates
+      (if (and (not-in candidate enclosing)
+               (or (is exact None)
+                   (_narrower-p (sub candidate 0) (sub candidate 1) False
+                                (sub exact 0) (sub exact 1) False)))
+          (= exact candidate)))
     (return (, exact (ife (is spanning None) None (, (sub spanning 2) (sub spanning 3))))))
 
   (def _lookup [self pos from-index to-index]
@@ -468,7 +494,7 @@
                (<= 0 col (len (sub lines (- line 1))))
                (<= 0 end-col (len (sub lines (- end-line 1)))))))
 
-(def _lpy-name-span [lines span name]
+(def _lpy-name-span [lines span name :place None]
   "The .lpy span spelling Python name name within node span span, or None.
    The spelling sits at no fixed place: a dotted symbol or (. x a) ends the
    node with it, a method call (.ff x) starts it right after the dot, a
@@ -476,15 +502,21 @@
    so each place is tried and the one that spells name (_spells-p) wins.  span
    lies inside lines (_in-buffer-p).  The words are read with no context scan
    (completion-word-span's before None): the node is code the reader read,
-   and a scan of the buffer per node would make the map quadratic."
+   and a scan of the buffer per node would make the map quadratic.  place
+   \"start\" or \"end\" tries that end of span alone: an alias spans
+   `name as asname`, and the two may be spelled alike (import x as x)."
   (= [[line col] [end-line end-col]] span)
   (= text (sub lines (- line 1)))
-  (if (and (== line end-line) (_spells-p (sub text [: col end-col]) name))
+  (if (and (!= place "end") (== line end-line)
+           (_spells-p (sub text [: col end-col]) name))
       (return (, (, line col) (, line end-col))))
   (= end-text (sub lines (- end-line 1)))
   (= start (sub (completion-word-span end-text end-col None) 1))
-  (if (and (< start end-col) (_spells-p (sub end-text [: start end-col]) name))
+  (if (and (!= place "start") (< start end-col)
+           (_spells-p (sub end-text [: start end-col]) name))
       (return (, (, end-line start) (, end-line end-col))))
+  (if (== place "end")
+      (return None))
   (= start (ife (and (< col (len text)) (in (sub text col) ".:")) (+ col 1) col))
   (= end (sub (completion-word-span text start None) 2))
   (if (and (< start end) (_spells-p (sub text [: start end]) name))
@@ -550,12 +582,23 @@
         (.append placeholders gen))
     (if (is-not gen None)
         (do (.append entries (, (sub gen 0) (sub gen 1) (sub lpy 0) (sub lpy 1) False))
+            (= alias (isinstance b ast.alias))
             (= named (_gen-name-span b gen))
             (if (is-not named None)
-                (do (= lpy-name (_lpy-name-span lines lpy (sub named 1)))
+                (do (= lpy-name (_lpy-name-span lines lpy (sub named 1)
+                                                :place (ife alias "start" None)))
                     (if (is-not lpy-name None)
                         (.append entries
                           (, (sub (sub named 0) 0) (sub (sub named 0) 1)
+                             (sub lpy-name 0) (sub lpy-name 1) True)))))
+            ;; An alias's asname ends its span (`name as asname`): an entry
+            ;; of its own, so a diagnostic on the bound name marks it.
+            (if (and alias b.asname)
+                (do (= [end-line end-col] (sub gen 1))
+                    (= lpy-name (_lpy-name-span lines lpy b.asname :place "end"))
+                    (if (is-not lpy-name None)
+                        (.append entries
+                          (, (, end-line (- end-col (len b.asname))) (, end-line end-col)
                              (sub lpy-name 0) (sub lpy-name 1) True)))))))
     (if leaf
         (continue))

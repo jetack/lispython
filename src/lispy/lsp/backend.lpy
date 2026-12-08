@@ -63,9 +63,9 @@
 ;; Backends and the setting
 ;; ---------------------------------------------------------------------------
 
-(def _scripts-binary [name]
+(def scripts-binary [name]
   "name's executable in this interpreter's scripts directory, else on PATH,
-   or None."
+   or None: how the LSP finds every tool it runs (the backends, ruff)."
   (= exe (or (sysconfig.get-config-var "EXE") ""))
   (= scripts (sysconfig.get-path "scripts"))
   (if scripts
@@ -105,14 +105,14 @@
 
 (def _pyrefly-argv []
   "The pyrefly binary's language server, or None."
-  (= binary (_scripts-binary "pyrefly"))
+  (= binary (scripts-binary "pyrefly"))
   (if (is binary None)
       (return None))
   (return [binary "lsp"]))
 
 (def _ty-argv []
   "The ty binary's language server, or None."
-  (= binary (_scripts-binary "ty"))
+  (= binary (scripts-binary "ty"))
   (if (is binary None)
       (return None))
   (return [binary "server"]))
@@ -249,6 +249,14 @@
    off; missing or None leaves them on (they need a backend all the same)."
   (return (not (and (isinstance init-options dict)
                     (is (.get init-options "pythonDiagnostics") False)))))
+
+(def resolve-ruff-diagnostics [init-options]
+  "Whether Ruff's lint findings are published (ruff_lint.lpy), from the LSP
+   client's initializationOptions key \"ruffDiagnostics\": only false turns
+   them off; missing or None leaves them on (they need ruff installed).
+   Independent of the backend: they run with the backend off too."
+  (return (not (and (isinstance init-options dict)
+                    (is (.get init-options "ruffDiagnostics") False)))))
 
 (def resolve-backend [init-options]
   "The backend name from the LSP client's initializationOptions (a dict or
@@ -1384,7 +1392,8 @@
    backend.  The backend comes from the initializationOptions given to
    configure (resolve-backend), and so does python-diagnostics
    (resolve-python-diagnostics), whether the backend's diagnostics are
-   forwarded.  The document-* hooks run on the LSP's loop and never raise:
+   forwarded, and ruff-diagnostics (resolve-ruff-diagnostics), whether
+   Ruff's findings are published.  The document-* hooks run on the LSP's loop and never raise:
    document-opened starts the backend when its diagnostics are forwarded;
    the others never start one, and send to one only when it already runs
    (a start sends the pushed buffers itself).  on-diagnostics, set by the
@@ -1400,6 +1409,7 @@
     (= self.cache-home cache-home)
     (= self.name None)
     (= self.python-diagnostics True)
+    (= self.ruff-diagnostics True)
     (= self.on-diagnostics None)
     (= self.on-view-prepared None)
     (= self.on-input-changed None)
@@ -1416,6 +1426,7 @@
     (try
       (= self.name (resolve-backend init-options))
       (= self.python-diagnostics (resolve-python-diagnostics init-options))
+      (= self.ruff-diagnostics (resolve-ruff-diagnostics init-options))
       (except [Exception]
         (.exception logger "lispython LSP: cannot resolve the Python backend")
         (= self.name OFF))))

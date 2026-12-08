@@ -63,6 +63,12 @@ lsp-pyrefly = [
 lsp-ty = [
     "ty>=1.2",
 ]
+# ruff, for the LSP's lint findings (lispy.lsp.ruff_lint: F401, F811, B006),
+# beside whichever backend runs. 0.16: older releases cannot parse Python
+# 3.15's `lazy import`, so a buffer holding one had no findings at all.
+lsp-ruff = [
+    "ruff>=0.16",
+]
 docs = [
     "mkdocs-material>=9.6.14",
     "mkdocs-macros-plugin>=1.3.7",

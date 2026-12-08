@@ -1536,6 +1536,8 @@ class ScriptedBackends:
     a view text to its (diagnostic, places) pairs."""
 
     name = "basedpyright"
+    # These runs' publishes are the backend's alone (test_lsp_ruff has Ruff's).
+    ruff_diagnostics = False
 
     def __init__(self):
         self.known = {}
