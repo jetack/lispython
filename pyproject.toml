@@ -63,6 +63,11 @@ lsp-pyrefly = [
 lsp-ty = [
     "ty>=1.2",
 ]
+# ruff, for the LSP's lint findings (lispy.lsp.ruff_lint: F401, F811, B006),
+# beside whichever backend runs.
+lsp-ruff = [
+    "ruff>=0.8",
+]
 docs = [
     "mkdocs-material>=9.6.14",
     "mkdocs-macros-plugin>=1.3.7",

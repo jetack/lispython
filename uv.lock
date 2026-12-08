@@ -301,6 +301,9 @@ lsp = [
 lsp-pyrefly = [
     { name = "pyrefly" },
 ]
+lsp-ruff = [
+    { name = "ruff" },
+]
 lsp-ty = [
     { name = "ty" },
 ]
@@ -321,10 +324,11 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
+    { name = "ruff", marker = "extra == 'lsp-ruff'", specifier = ">=0.8" },
     { name = "toml", marker = "extra == 'dev'", specifier = ">=0.10.2" },
     { name = "ty", marker = "extra == 'lsp-ty'", specifier = ">=1.2" },
 ]
-provides-extras = ["dev", "lsp", "lsp-pyrefly", "lsp-ty", "docs"]
+provides-extras = ["dev", "lsp", "lsp-pyrefly", "lsp-ty", "lsp-ruff", "docs"]
 
 [[package]]
 name = "lsprotocol"

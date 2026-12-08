@@ -10,9 +10,9 @@ PYTHONS = ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
 
 # Every backend (basedpyright: lsp, pyrefly: lsp-pyrefly, ty: lsp-ty), so
-# every real-backend test runs. The CI test job runs the same extras
-# (tests/test_ci_workflow.py).
-EXTRAS = ["dev", "lsp", "lsp-pyrefly", "lsp-ty"]
+# every real-backend test runs, and the LSP's ruff (lsp-ruff). The CI test
+# job runs the same extras (tests/test_ci_workflow.py).
+EXTRAS = ["dev", "lsp", "lsp-pyrefly", "lsp-ty", "lsp-ruff"]
 
 
 @nox.session(python=PYTHONS)
