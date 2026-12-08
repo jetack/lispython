@@ -1236,24 +1236,17 @@
   (try
     (with [(fresh-modules search-dirs) as entered]
       (= macro-epoch entered)
-      ;; How many failures the forms before this one recorded.
-      (= recorded 0)
       (for [form statements error] in (compile-unit-forms forms scope :recover recover)
         (if (is error None)
             (.extend body [statement for statement in statements
                            if (not-in (id statement) fillers)])
-            ;; A form failing as a whole leaves the view with every stand-in
-            ;; recover made in it, so it is reported alone (_record-failure,
-            ;; _cursor-failure).
-            (do (del (sub failures [: recorded None]))
-                (.append failures (, form error))
+            (do (.append failures (, form error))
                 ;; The table as it stands after the form, before the next.
                 (= placeholders (form-placeholders
                                   form (.get scope "__macro_namespace")))
                 (if placeholders
                     (= placeheld True))
-                (.extend body placeholders)))
-        (= recorded (len failures))))
+                (.extend body placeholders)))))
     (except [Exception as e]
       (return (CompiledBuffer None :stage COMPILE-STAGE :error e :epoch macro-epoch
                               :failures failures))))
