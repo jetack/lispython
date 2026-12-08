@@ -872,14 +872,13 @@ class TestClassBases:
 
 
 class TestAnnotatedAssignmentSimple:
-    """AnnAssign.simple follows the compiled target: (sub a) is the name a,
-    recorded in __annotations__ like a bare a."""
+    """AnnAssign.simple follows the compiled target: a name is recorded in
+    __annotations__, an attribute or subscript is not."""
 
     @pytest.mark.parametrize(
         ("lispy", "simple"),
         [
             ("(= a ^int 1)", 1),
-            ("(= (sub a) ^int 1)", 1),
             ("(= (. a b) ^int 1)", 0),
             ("(= (sub a 1) ^int 1)", 0),
         ],
@@ -888,9 +887,6 @@ class TestAnnotatedAssignmentSimple:
         [node] = compile_unit(parse(lispy), {})
         assert isinstance(node, ast.AnnAssign)
         assert node.simple == simple
-
-    def test_wrapped_name_is_annotated_as_the_name(self):
-        assert stmt_to_dump("(= (sub a) ^int 1)") == ast.dump(ast.parse("a: int = 1"))
 
     def test_one_operand_attribute_target_is_refused(self):
         with pytest.raises(LispyCompileError, match="missing its attr"):

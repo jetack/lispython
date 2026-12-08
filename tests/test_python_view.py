@@ -386,6 +386,58 @@ class TestFailures:
         ]
         assert nested == []
 
+    def test_a_failure_inside_a_macro_calls_failure_is_not_recorded(self):
+        # Defect: a failure of a node a macro made is recorded at the call's
+        # lent span, and a later failure of the user's operand inside the
+        # call nested in it, so the cursor's failure there was the outer one.
+        src = "(defmacro bad2 [x] (return `(+ (.foo) ~x)))\n(= z (bad2 ()))"
+        failures = pv.compile_buffer(src).failures
+        assert [(f.lineno, f.col_offset, f.end_col_offset) for f, _ in failures] == [
+            (2, 5, 14)
+        ]
+
+    def test_a_refused_value_holding_a_yield_keeps_its_function_a_generator(self):
+        # Defect: the refused value stood as the Any value, dropping the
+        # yield in it, so g was no generator and its `return 2` made the
+        # backend report "int is not iterable" at the user's (for x in (g)).
+        src = "(def g []\n  (= v (f (yield 1) :k))\n  (return 2))"
+        compiled = pv.compile_buffer(src)
+        [g] = compiled.view.tree.body[-1:]
+        assert any(isinstance(n, pv.ast.Yield) for n in pv.ast.walk(g))
+        assert [f.lineno for f, _ in compiled.failures] == [2]
+
+    def test_a_refused_value_holding_a_walrus_keeps_its_name(self):
+        # Defect: the refused value stood as the Any value, dropping the
+        # walrus in it, so the user's later w was "not defined".  The
+        # declaration is positioned at w; a walrus in a nested lambda is
+        # that scope's.
+        src = "(def h []\n  (print (f (:= w 1) (fn [] (:= u 2)) :k))\n  (return w))"
+        compiled = pv.compile_buffer(src)
+        h = compiled.view.tree.body[-1]
+        [declared] = [s for s in h.body if isinstance(s, pv.ast.Assign)]
+        assert [t.id for t in declared.targets] == ["w"]
+        view = compiled.view
+        start = locate(view.text, "w = ")
+        assert pv.lpy_range(view, src, start, plus(start, 1)) == (
+            locate(src, "w 1"),
+            plus(locate(src, "w 1"), 1),
+        )
+
+    @pytest.mark.parametrize("src", ["(= (sub ()) 1)", "(del (sub ()))"])
+    def test_the_any_value_is_never_a_target(self, src):
+        # Defect: (sub x) with no index compiled to x itself, so a () there
+        # stood as the Any value and was rebound or deleted.
+        compiled = pv.compile_buffer(f"(def f []\n  {src}\n  1)")
+        targets = [
+            node
+            for node in pv.ast.walk(compiled.view.tree.body[-1])
+            if isinstance(node, pv.ast.Name)
+            and node.id == pv.ANY_VALUE
+            and not isinstance(node.ctx, pv.ast.Load)
+        ]
+        assert targets == []
+        assert [f.lineno for f, _ in compiled.failures] == [2]
+
     def test_a_pattern_is_never_stood_in_for(self):
         # A stand-in value in a pattern would be a capture pattern, which
         # matches what the literal the user typed never does.

@@ -86,8 +86,8 @@ def assign_compile(sexp):
         return ast.AnnAssign(
             target=target_node,
             annotation=(yield expr_steps(annotation)),
-            # Decided on the compiled target: (sub a) compiles to the
-            # name a, which Python records in __annotations__ like a bare a.
+            # Decided on the compiled target: a name, which Python records in
+            # __annotations__, or an attribute or subscript, which it does not.
             simple=int(isinstance(target_node, ast.Name)),
             **value_dict,
             **sexp.position_info,

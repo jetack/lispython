@@ -355,7 +355,9 @@ def subscript_slice_compile(slice):
 
 def subscript_compile(sexp, ctx):
     op = sexp.op
-    [[value], slices] = form_parts(sexp, ("value",))
+    # Python has no subscription without an index: (sub x) is refused.
+    [[value, first_slice], more_slices] = form_parts(sexp, ("value", "index"))
+    slices = [first_slice, *more_slices]
     op_pos = op.position_info
     rst = yield expr_steps(value)
     for slice in slices:

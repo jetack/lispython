@@ -1011,18 +1011,24 @@
 ;; (yield x)) that stood as `...` would make a backend infer a function
 ;; returning None (a false None operand at (+ (f) 1), a false "None is not
 ;; iterable" over a generator).  It keeps them with an Any value instead.
-;; A return or yield inside a nested def, class or lambda is that scope's.
+;; A walrus binds its name in the function too, so a failed statement holding
+;; one would leave a false "is not defined" at the user's later use of it:
+;; its name is declared as a placeholder's is.  A refused value holding a
+;; yield or walrus (_SCOPE-EFFECT-HEADS) declines to be the Any value, which
+;; would drop it, so its statement fails and keeps it here.
+;; A return, yield or walrus inside a nested def, class or lambda is that
+;; scope's.
 (= _SCOPE-HEADS (+ _DEFINITION-HEADS LAMBDA-HEADS))
 (= _YIELD-HEADS (frozenset ["yield" "yield-from"]))
+(= _SCOPE-EFFECT-HEADS (| _YIELD-HEADS (frozenset [":="])))
 
-(def _value-fillers [form]
-  "The positionless statements keeping what form, a failed statement,
-   tells of its function (see above): `yield ANY-VALUE` when it holds a
-   (yield ...) or (yield-from ...), then `return ANY-VALUE` when it holds a
-   (return ...), or [] for neither.  One iterative walk of its forms (a
-   macro may share a node, so each is walked once), never into quoted data
-   or a nested scope (_SCOPE-HEADS)."
+(def _scope-effects [form]
+  "(heads, walruses) of form: the head of each form in it and each (:= ...)
+   in it, outside quoted data and nested scopes (_SCOPE-HEADS).  One
+   iterative walk of its forms (a macro may share a node, so each is walked
+   once)."
   (= heads (set))
+  (= walruses [])
   (= seen (set))
   (= pending [form])
   (while pending
@@ -1036,15 +1042,38 @@
                            None))
               (if (not-in head _SCOPE-HEADS)
                   (do (.add heads head)
+                      (if (== head ":=")
+                          (.append walruses node))
                       (.extend pending node.list))))
           (and (isinstance node Wrapper) (not (isinstance node MetaIndicator)))
           (.extend pending (wrapper-forms node))))
+  (return (, heads walruses)))
+
+(def _value-fillers [form table]
+  "The statements keeping what form, a failed statement compiled under the
+   macro table table, tells of its function (see above): a declaration of
+   each name a (:= name value) in it binds (_any-declaration, never for a
+   name a macro made, nor one _bound-name refuses), `yield ANY-VALUE` when
+   it holds a (yield ...) or (yield-from ...), then `return ANY-VALUE` when
+   it holds a (return ...), or [] for none.  Only a declared name has a
+   position."
+  (= [heads walruses] (_scope-effects form))
   (= fillers [])
+  (for walrus in walruses
+    (if (< (len walrus) 2)
+        (continue))
+    (= target (sub walrus 1))
+    (if (or (getattr target "lent_position" False)
+            (not (getattr target "lineno" None)))
+        (continue))
+    (= name (_bound-name target table))
+    (if (is-not name None)
+        (.append fillers (_any-declaration name target (atom-text target)))))
   (if (& heads _YIELD-HEADS)
-      (.append fillers (ast.Expr :value (ast.Yield :value (_any-value)))))
+      (.append fillers (_positionless (ast.Expr :value (ast.Yield :value (_any-value))))))
   (if (in "return" heads)
-      (.append fillers (ast.Return :value (_any-value))))
-  (return [(_positionless filler) for filler in fillers]))
+      (.append fillers (_positionless (ast.Return :value (_any-value)))))
+  (return fillers))
 
 (def _any-value []
   "A positionless load of ANY-VALUE."
@@ -1052,14 +1081,19 @@
 
 (def _record-failure [failures form error]
   "Append (form, error) to failures, first dropping each failure whose
-   form's span lies strictly inside form's.  A statement or expression is
-   handed to recovery only once its compile failed past every failure
-   recovered inside it, whose stand-ins then leave the view with it, so
-   failures never nest (_cursor-failure).  A macro call's span (lent to a
-   statement it made) may also hold a failure of a sibling statement it
-   made, which the call's then stands for.  An equal span is no nesting:
-   _reported-failures keeps it once per message."
+   form's span lies strictly inside form's; or, when form's span lies
+   strictly inside a recorded failure's, record nothing.  A statement or
+   expression is handed to recovery only once its compile failed past every
+   failure recovered inside it, whose stand-ins then leave the view with it,
+   so failures never nest and the outer one is kept (_cursor-failure).  A
+   macro call's span (lent to a node it made) may also hold a failure of
+   another node it made or of an operand the user wrote inside the call, met
+   before or after it: the call's then stands for both.  An equal span is no
+   nesting: _reported-failures keeps it once per message."
   (= span (_form-span form))
+  (if (any [(_span-inside-p span (_form-span (sub failure 0)))
+            for failure in failures])
+      (return))
   (= (sub failures [: None None])
      [failure for failure in failures
       if (not (_span-inside-p (_form-span (sub failure 0)) span))])
@@ -1142,7 +1176,11 @@
     ;; around it, and at the top to compile-unit-forms, which reports the
     ;; form as written.  One a macro made with its call's position lent is
     ;; recorded there, at the call.
-    (if (not (getattr sexp "lineno" None))
+    ;; A refused value holding a yield or walrus declines too, since the Any
+    ;; value would drop it: its statement keeps it (_value-fillers).
+    (if (or (not (getattr sexp "lineno" None))
+            (and (== kind RECOVER-EXPRESSION)
+                 (& (sub (_scope-effects sexp) 0) _SCOPE-EFFECT-HEADS)))
         (raise error))
     (_record-failure failures sexp error)
     ;; A refused value stands as the Any value, so the statement around it
@@ -1153,11 +1191,12 @@
     ;; A failed statement keeps the names it plainly binds
     ;; (form-placeholders: the table as it stands when it compiled), never
     ;; for one a macro made, whose names the user never wrote, and its
-    ;; returns and yields (_value-fillers).
+    ;; returns, yields and walrus names (_value-fillers).
+    (= table (.get scope "__macro_namespace"))
     (= placeholders (ife (getattr sexp "lent_position" False)
                          []
-                         (form-placeholders sexp (.get scope "__macro_namespace"))))
-    (= stand-ins (+ placeholders (_value-fillers sexp)))
+                         (form-placeholders sexp table)))
+    (= stand-ins (+ placeholders (_value-fillers sexp table)))
     (if stand-ins
         (do (= placeheld True)
             (return stand-ins)))
