@@ -3559,23 +3559,53 @@ def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):
     ]
 
 
+# What scripts/ holds beside the script, the script's import of it, and the
+# name an unresolved-import message would carry.
+SCRIPT_SIBLINGS = {
+    "module": ({"sibling.py": "X = 1\n"}, "(import sibling)", "sibling.X", "sibling"),
+    "namespace-package": (
+        {"helpers/util.py": "X = 1\n"},
+        "(from helpers [util])",
+        "util.X",
+        "helpers",
+    ),
+    "lpy-namespace-package": (
+        {"helpers/util.lpy": "(= X 1)\n"},
+        "(from helpers [util])",
+        "util.X",
+        "helpers",
+    ),
+    "regular-package": (
+        {"hp/__init__.py": "", "hp/util.py": "X = 1\n"},
+        "(from hp [util])",
+        "util.X",
+        "hp",
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", list(SCRIPT_SIBLINGS))
 @pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
 def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
-    project, tmp_path, name
+    project, tmp_path, name, layout
 ):
     # Defects: a buffer of scripts/y.lpy not yet on disk, opened while the
     # backend runs, is analysed under the default search list, so its
-    # (import sibling) of scripts/sibling.py, which `python scripts/y.py`
-    # resolves, is reported unresolved until the first save; or the
-    # running backend does not take the config the open's sweep wrote (a
-    # new nested pyrefly.toml, a new executionEnvironments entry).
+    # import of a module, a regular package or a namespace package (.py or
+    # .lpy) in scripts/, which `python scripts/y.py` resolves, is reported
+    # unresolved until the first save (under ty, whose lookup beside the
+    # view file finds only what the view mirrors there); or the running
+    # backend does not take the config the open's sweep wrote (a new nested
+    # pyrefly.toml, a new executionEnvironments entry).
     argv = backend.backend_argv(name)
     if argv is None:
         pytest.skip(f"{name} is not installed (its lsp extra)")
+    files, import_form, use, sibling = SCRIPT_SIBLINGS[layout]
     scripts = project / "scripts"
-    scripts.mkdir()
-    (scripts / "sibling.py").write_text("X = 1\n")
-    source = "(import sibling)\n(import no-such-module-anywhere)\n(print sibling.X)\n"
+    for rel, text in files.items():
+        (scripts / rel).parent.mkdir(parents=True, exist_ok=True)
+        (scripts / rel).write_text(text)
+    source = f"{import_form}\n(import no-such-module-anywhere)\n(print {use})\n"
     view = pv.compile_view(source)
     main_source = "(= y 1)\n"
     main_view = pv.compile_view(main_source)
@@ -3600,9 +3630,10 @@ def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     def settled():
         # Positive control: the module no directory holds is reported.
         found = messages(script, view.text) or []
-        return any("no_such_module" in m for m in found) and not any(
-            "sibling" in m for m in found
-        )
+        return any("no_such_module" in m for m in found) and not unresolved(found)
+
+    def unresolved(found):
+        return [m for m in found if sibling in m or "util" in m]
 
     async def scenario():
         try:
@@ -3628,7 +3659,7 @@ def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
     assert found is not None and any("no_such_module" in m for m in found)
-    assert not any("sibling" in m for m in found)
+    assert unresolved(found) == []
 
 
 # Runs lispython's LSP with its real backends, and one extra request,

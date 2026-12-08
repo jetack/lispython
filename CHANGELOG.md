@@ -74,8 +74,9 @@ follows [Semantic Versioning](https://semver.org/).
   default, see Changed). Its rule severities come from the project's
   `ty.toml` `[rules]`, else `[tool.ty.rules]` in `pyproject.toml`
   (severities only; paths and other tables ignored), and
-  `; ty: ignore[rule, ...]` silences a line. A script's import of a module
-  beside it (`scripts/x.lpy` importing `scripts/helper.py`, as
+  `; ty: ignore[rule, ...]` silences a line. A script's import of a module,
+  a regular package or a namespace package beside it (`scripts/x.lpy`
+  importing `scripts/helper.py` or `scripts/helpers/util.py`, as
   `lpy scripts/x.lpy` does) resolves through ty's own lookup in the
   importing file's directory and those above it, also for the first unsaved
   buffer of a new script directory. Known limits under ty: a sibling module

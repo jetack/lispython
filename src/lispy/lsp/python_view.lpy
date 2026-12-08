@@ -2768,8 +2768,18 @@
   (return (any ((osp.isfile (osp.join directory name))
                 for name in (, "__init__.py" "__init__.pyi")))))
 
+(def _holding-entries [view-dir paths]
+  "The entries of view-dir that are or hold one of paths."
+  (= entries (set))
+  (for kept in paths
+    (= rel (osp.relpath kept view-dir))
+    (if (not (or (== rel os.curdir) (== rel os.pardir)
+                 (.startswith rel (+ os.pardir os.sep))))
+        (.add entries (osp.join view-dir (sub (.split rel os.sep) 0)))))
+  (return entries))
+
 (def _mirror-py-files [project-root root view-base directory shadows links reserved
-                       made dropped]
+                       mirrored made dropped]
   "Link the modules of directory, an import root with a shadow or an open
    document's first search dir (a new script directory's first buffer, not
    yet saved, has no shadow), into the view beside its shadows, so a
@@ -2777,18 +2787,26 @@
    maps to: the view root for the project, an outside-view-dir for an
    outside dir; every write is checked against root, the view root itself,
    so a link swapped in anywhere below it stops it): each real .py and .pyi file as a file link, each
-   regular package (_regular-package-p) as one directory link, so the
-   backend analyses them as view modules, under the view's config, and they
-   see the shadows.  Left out: a view directory this sweep needs real, one
-   holding a shadow or a link of it (a package overlaid around a shadow,
-   _overlay-package, which runs first; a stale view directory of a package
-   that lost its last .lpy is replaced by the link), a .py that a shadow
-   replaces (its .lpy wins on import), _pruned-p directories and the view's
-   own files (reserved, _view-own-files).  A namespace package (no __init__) or an
-   extension module is not linked, nor is a regular package holding a
-   nested import root's shadow (pkg/sub/x.lpy with no pkg/sub/__init__),
-   whose view directory is real but holds no __init__: the import root is
-   no package, so each still resolves on the real path.  A directory whose
+   subdirectory, a regular package or a namespace portion, as one directory
+   link, so the backend analyses them as view modules, under the view's
+   config, and they see the shadows; and a backend that searches a script's
+   directory only beside its view file (ty) finds every one of them, as
+   `python script` finds them on sys.path[0].  Left out: a view directory
+   this sweep needs real, one holding a shadow or a link of it (a package
+   or namespace portion overlaid around a shadow, _overlay-package, which
+   runs first; a stale view directory of a package that lost its last .lpy
+   is replaced by the link), a namespace portion that is or holds a
+   directory this sweep mirrors into (mirrored, the view directories of the
+   import roots and open documents' search dirs mirrored) or a view's own
+   file (the nested pyrefly.toml of an open script directory with no shadow
+   yet): its view directory stays real, filled by its own mirror when it
+   is mirrored, else its modules resolve on the real path; a .py that a shadow replaces (its .lpy wins on
+   import), _pruned-p directories and the view's own files (reserved,
+   _view-own-files).  A regular package in that place is still linked (the
+   directory inside it is reached through the link, below).  An extension module is not linked, nor is a regular
+   package holding a nested import root's shadow (pkg/sub/x.lpy with no
+   pkg/sub/__init__), whose view directory is real but holds no __init__:
+   the import root is no package, so each still resolves on the real path.  A directory whose
    view directory is or lies below a directory link of this sweep (a script
    directory inside a linked package) is reached through that link and
    left alone.  Each link made or kept is added to links, and made and
@@ -2802,12 +2820,16 @@
     (if (in above links)
         (return))
     (= above (osp.dirname above)))
-  ;; The entries of view-dir that hold a shadow or link of this sweep.
-  (= needed (set))
-  (for kept in (+ (list shadows) (list links))
-    (= rel (osp.relpath kept view-dir))
-    (if (and (in os.sep rel) (not (.startswith rel (+ os.pardir os.sep))))
-        (.add needed (osp.join view-dir (sub (.split rel os.sep) 0)))))
+  ;; A link an earlier sweep made there (the namespace portion scripts/,
+  ;; linked whole before a script of it was open) goes: links written
+  ;; through it would land in the project.
+  (try
+    (_real-view-dir root view-dir)
+    (except [OSError as e]
+      (.warning logger "lispython view: cannot mirror %s: %s" directory e)
+      (return)))
+  (= needed (_holding-entries view-dir (+ (list shadows) (list links))))
+  (= own-dirs (_holding-entries view-dir (+ (list reserved) (list mirrored))))
   (try
     (= entries (sorted (os.listdir directory)))
     (except [OSError]
@@ -2818,7 +2840,8 @@
     (if (or (in path shadows) (in path links) (in path reserved) (in path needed))
         (continue))
     (if (osp.isdir target)
-        (if (or (_pruned-p directory name) (not (_regular-package-p target)))
+        (if (or (_pruned-p directory name)
+                (and (in path own-dirs) (not (_regular-package-p target))))
             (continue))
         (if (not (and (.endswith name (, ".py" ".pyi")) (osp.isfile target)))
             (continue)))
@@ -3283,9 +3306,15 @@
     (for package in (sorted packages)
       (_overlay-package base-root root base-view package source-dirs shadows links
                         reserved made dropped))
+    ;; Kept real: a namespace portion holding one of them (scripts/ under
+    ;; a project-root script) would otherwise be linked whole by its parent's
+    ;; mirror, and its own mirror could write nothing there.
+    (= mirrored (- (set [(_view-dir base-root base-view directory)
+                         for directory in module-dirs])
+                   (set [None])))
     (for directory in (sorted module-dirs)
       (_mirror-py-files base-root root base-view directory shadows links reserved
-                        made dropped)))
+                        mirrored made dropped)))
   (= removed (+ dropped (_sweep-orphans root shadows links)))
   (return (ShadowSweep (sorted shadows) (sorted written) (sorted removed)
                        (sorted made))))

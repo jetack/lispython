@@ -1867,7 +1867,8 @@ class TestShadows:
         # its other modules in the view, so a pure-.py package beside them
         # resolves to the real directory, where pyrefly analyses it under
         # the project's own config (or none) and it cannot see the shadows.
-        # A namespace package or a hidden directory is never linked.
+        # A namespace package is linked as a package is; a hidden directory
+        # never is.
         project, root = tmp_path / "project", tmp_path / "view"
         src = project / "src"
         for name, text in [
@@ -1884,13 +1885,39 @@ class TestShadows:
         view_src = root / "src"
         for _ in range(2):  # the second sweep keeps every link
             pv.write_shadows(str(project), str(root))
-            for name in ["purepkg", "top.py", "top.pyi"]:
+            for name in ["purepkg", "top.py", "top.pyi", "nsdir"]:
                 assert os.readlink(view_src / name) == str(src / name)
-            assert not os.path.lexists(view_src / "nsdir")
             assert not os.path.lexists(view_src / ".hidden")
             lpkg = view_src / "lpkg"
             assert lpkg.is_dir() and not lpkg.is_symlink()
             assert (lpkg / "core.py").is_file() and not (lpkg / "core.py").is_symlink()
+
+    def test_a_linked_namespace_portion_turns_real_when_a_script_opens_in_it(
+        self, tmp_path
+    ):
+        # Defect: scripts/, a namespace portion of the project root's script
+        # main.lpy, is linked whole while no script of it is open; once
+        # scripts/y.lpy opens unsaved, the link stays, so the mirror of its
+        # directory is refused and ty, which looks beside the view file,
+        # finds none of its siblings.
+        project, root = tmp_path / "project", tmp_path / "view"
+        self.write(project / "main.lpy", "(= m 1)")
+        scripts = project / "scripts"
+        self.write(scripts / "sibling.py", "X = 1")
+        self.write(scripts / "helpers" / "util.py", "X = 1")
+        manifest = pv.ShadowManifest()
+        pv.write_shadows(str(project), str(root), manifest=manifest)
+        assert os.readlink(root / "scripts") == str(scripts)
+        pv.write_shadows(
+            str(project),
+            str(root),
+            manifest=manifest,
+            open_paths=[str(scripts / "y.lpy")],
+        )
+        view_scripts = root / "scripts"
+        assert view_scripts.is_dir() and not view_scripts.is_symlink()
+        assert os.readlink(view_scripts / "sibling.py") == str(scripts / "sibling.py")
+        assert os.readlink(view_scripts / "helpers") == str(scripts / "helpers")
 
     def test_a_package_that_lost_its_last_lpy_is_linked_at_once(self, tmp_path):
         # Defect: the package's view directory from the sweep before, still
@@ -2767,7 +2794,9 @@ class TestShadows:
         (root / ".top.py.dead.tmp").symlink_to(project / "top.lpy")
         os.utime(root / ".top.py.dead.tmp", (old, old), follow_symlinks=False)
         self.write(root / "tmplive.tmp", "theirs")
+        # Gone whole: an empty lib/ left behind is a namespace portion, linked.
         (project / "lib" / "m.lpy").unlink()
+        (project / "lib").rmdir()
         pv.write_shadows(str(project), str(root))
         assert sorted(os.listdir(root)) == [".lock", "tmplive.tmp", "top.py"]
 
