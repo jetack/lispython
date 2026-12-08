@@ -528,14 +528,14 @@ def test_backend_off_gives_the_fallback_list(complete, off_backends, monkeypatch
 def test_a_buffer_that_does_not_compile_gives_the_fallback_list(
     complete, backend_requests
 ):
-    # A refused form before the cursor in the statement holding it: neither
-    # the buffer nor its prefix compiles there, so there is no view to ask
-    # the backend about.
-    labels = set(by_label(complete(CLASS.format("(if (def)\n      (|))"))[2]))
+    # A refused form (a with's target) before the cursor in the statement
+    # holding it: neither the buffer nor its prefix compiles there, so there
+    # is no view to ask the backend about.
+    labels = set(by_label(complete(CLASS.format("(with [x as (def)]\n      (|))"))[2]))
     assert backend_requests.sent == []
     assert_fallback_list(labels)
     # An attribute gets nothing: only the backend knows self's members.
-    assert complete(CLASS.format("(if (def)\n      self.|)"))[2] == []
+    assert complete(CLASS.format("(with [x as (def)]\n      self.|)"))[2] == []
     assert backend_requests.sent == []
     # A refused form elsewhere is only left out of the view, so the backend
     # answers there as it does once the buffer compiles.

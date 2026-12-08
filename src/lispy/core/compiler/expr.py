@@ -159,7 +159,9 @@ def call_compile(sexp):
                 + (f"; {hint}" if hint else ""),
                 sexp,
             )
-    func = yield expr_steps(op)
+    # A refused head is not recovered alone: its operands were written for
+    # a form it was meant to be (a def's parameters), so the call is.
+    func = yield expr_steps(op, recoverable=False)
     [args, keywords] = yield call_args_parse(operands)
     return ast.Call(func=func, args=args, keywords=keywords, **sexp.position_info)
 
@@ -314,7 +316,7 @@ def target_compile(sexp, kind):
     compile() rejects.
     """
     if kind == "walrus":
-        check_target((yield expr_steps(sexp)), kind)
+        check_target((yield expr_steps(sexp, recoverable=False)), kind)
         return (yield expr_steps(sexp, ast.Store))
     node = yield expr_steps(sexp, ast.Del if kind == "delete" else ast.Store)
     check_target(node, kind)
@@ -920,9 +922,32 @@ def metaindicator_compile(sexp):
     raise LispyCompileError(f"{form} is only allowed inside a quasiquote", sexp)
 
 
-def expr_steps(sexp, ctx=ast.Load):
+def expr_steps(sexp, ctx=ast.Load, recoverable=True):
     """The steps compiling one expression: its form's generator, or the node
-    itself for a leaf (see the module docstring)."""
+    itself for a leaf (see the module docstring).
+
+    Under a compile recovery (COMPILE_RECOVERY, compiler/utils.py), a loaded
+    value that is refused (a LispyCompileError: a refusal, a features.require
+    gate, a warning a filter made an error) is handed to it and its stand-in
+    takes its place, so the statement around it compiles as written. Never a
+    target (Store, Del), nor where a caller passes ``recoverable=False``: a
+    pattern's value or a walrus target, where a stand-in would change what
+    is bound or matched; a call's head, whose operands mean nothing without
+    it; an expression statement's own expression. Those fail the expression
+    or statement around them."""
+    if recoverable and ctx is ast.Load and recovering_p():
+        return _recovering_steps(sexp)
+    return _form_steps(sexp, ctx)
+
+
+def _recovering_steps(sexp):
+    try:
+        return (yield _form_steps(sexp, ast.Load))
+    except LispyCompileError as error:
+        return recovered(sexp, error, RECOVER_EXPRESSION)
+
+
+def _form_steps(sexp, ctx):
     # An annotation compiles as its value, loaded; a chain of them in a loop.
     while isinstance(sexp, Annotation):
         [sexp, ctx] = [sexp.value, ast.Load]

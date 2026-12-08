@@ -39,6 +39,7 @@
 (from lispy.core.builtins [LAMBDA-HEADS])
 (from lispy.core.compiler.expr [def-args-walk param-bindings])
 (from lispy.core.compiler.stmt [import-bindings])
+(from lispy.core.compiler.utils [RECOVER-EXPRESSION])
 (from lispy.core.errors [LispyCompileError compile-errors])
 (from lispy.core.nodes [Annotation Bracket DoubleStarred Expression GluedHead Keyword
                          MetaIndicator Paren Starred Symbol Wrapper atom-text
@@ -775,11 +776,11 @@
    seeding) or the module tracking around the forms, never one form's
    compile; VIEW-STAGE is the unparse or the re-parse of the generated
    module, which no diagnostic names.  failures, in source order and each
-   once (_reported-failures), are the
-   (form, exception) of each statement that failed to compile, at any
-   depth, and of each top-level form that failed to expand: the view holds
-   everything else (compile-buffer), and diagnostics report each.  epoch is the macro environment it compiled
-   under (macro_modules.epoch)."
+   once (_reported-failures), never nested (_record-failure), are the
+   (form, exception) of each value or statement that failed to compile, at
+   any depth, and of each top-level form that failed as a whole: the view
+   holds everything else (compile-buffer), and diagnostics report each.
+   epoch is the macro environment it compiled under (macro_modules.epoch)."
   (def __init__ [self view :stage None :error None :epoch None :failures (,)]
     (= self.epoch epoch)
     (= self.view view)
@@ -1004,30 +1005,71 @@
         (return found)))
   (return []))
 
-;; What a failed statement that binds no name stands as in a body, keyed by
-;; its head: a function's return type and whether it is a generator are read
-;; off its return and yield statements, so a failed one standing as `...`
-;; would make a backend infer a function returning None (a false None
-;; operand at (+ (f) 1), a false "None is not iterable" over a generator).
-;; Each keeps its kind with an Any value instead.
-(= _VALUE-FILLERS {"return" (fn [value] (ast.Return :value value))
-                   "yield" (fn [value] (ast.Expr :value (ast.Yield :value value)))
-                   "yield-from" (fn [value] (ast.Expr :value (ast.YieldFrom :value value)))})
+;; A function's return type and whether it is a generator are read off its
+;; return and yield statements, so a failed statement holding one (the
+;; failed (return 1 2) itself, or a malformed (for x in) around a
+;; (yield x)) that stood as `...` would make a backend infer a function
+;; returning None (a false None operand at (+ (f) 1), a false "None is not
+;; iterable" over a generator).  It keeps them with an Any value instead.
+;; A return or yield inside a nested def, class or lambda is that scope's.
+(= _SCOPE-HEADS (+ _DEFINITION-HEADS LAMBDA-HEADS))
+(= _YIELD-HEADS (frozenset ["yield" "yield-from"]))
 
-(def _body-filler [form table]
-  "The positionless statement standing in a body for form, a failed
-   statement for which form-placeholders has none, and whether it reads
-   ANY-VALUE: a return or yield of ANY-VALUE for a (return ...), (yield ...)
-   or (yield-from ...) (_VALUE-FILLERS), else `...`."
-  (= head (ife (and (isinstance form Paren) (> (len form) 0)
-                    (not (_macro-head-p form table)))
-               (atom-text (sub form 0))
-               None))
-  (if (in head _VALUE-FILLERS)
-      (return (, (_positionless ((sub _VALUE-FILLERS head)
-                                 (ast.Name :id ANY-VALUE :ctx (ast.Load))))
-                 True)))
-  (return (, (_positionless (ast.Expr :value (ast.Constant :value Ellipsis))) False)))
+(def _value-fillers [form]
+  "The positionless statements keeping what form, a failed statement,
+   tells of its function (see above): `yield ANY-VALUE` when it holds a
+   (yield ...) or (yield-from ...), then `return ANY-VALUE` when it holds a
+   (return ...), or [] for neither.  One iterative walk of its forms (a
+   macro may share a node, so each is walked once), never into quoted data
+   or a nested scope (_SCOPE-HEADS)."
+  (= heads (set))
+  (= seen (set))
+  (= pending [form])
+  (while pending
+    (= node (.pop pending))
+    (if (in (id node) seen)
+        (continue))
+    (.add seen (id node))
+    (cond (isinstance node Expression)
+          (do (= head (ife (and (isinstance node Paren) (> (len node) 0))
+                           (atom-text (sub node 0))
+                           None))
+              (if (not-in head _SCOPE-HEADS)
+                  (do (.add heads head)
+                      (.extend pending node.list))))
+          (and (isinstance node Wrapper) (not (isinstance node MetaIndicator)))
+          (.extend pending (wrapper-forms node))))
+  (= fillers [])
+  (if (& heads _YIELD-HEADS)
+      (.append fillers (ast.Expr :value (ast.Yield :value (_any-value)))))
+  (if (in "return" heads)
+      (.append fillers (ast.Return :value (_any-value))))
+  (return [(_positionless filler) for filler in fillers]))
+
+(def _any-value []
+  "A positionless load of ANY-VALUE."
+  (return (_positionless (ast.Name :id ANY-VALUE :ctx (ast.Load)))))
+
+(def _record-failure [failures form error]
+  "Append (form, error) to failures, first dropping each failure whose
+   form's span lies strictly inside form's.  A statement or expression is
+   handed to recovery only once its compile failed past every failure
+   recovered inside it, whose stand-ins then leave the view with it, so
+   failures never nest (_cursor-failure).  A macro call's span (lent to a
+   statement it made) may also hold a failure of a sibling statement it
+   made, which the call's then stands for.  An equal span is no nesting:
+   _reported-failures keeps it once per message."
+  (= span (_form-span form))
+  (= (sub failures [: None None])
+     [failure for failure in failures
+      if (not (_span-inside-p (_form-span (sub failure 0)) span))])
+  (.append failures (, form error)))
+
+(def _span-inside-p [inner outer]
+  "Whether span inner lies inside span outer and is not it."
+  (return (and (is-not inner None) (is-not outer None) (!= inner outer)
+               (<= (sub outer [: None 2]) (sub inner [: None 2]))
+               (<= (sub inner [: 2 None]) (sub outer [: 2 None])))))
 
 (def _with-any-import [body]
   "body with `from typing import Any as ANY-ALIAS` and `ANY-VALUE:
@@ -1057,14 +1099,17 @@
    the backend gets and whose failures diagnostics report.  The parse is
    strict and runs in compile-errors for filename (the document's path), so
    a parse warning names that file; a parse error gives no view.  The forms
-   compile one at a time (compile-unit-forms) under statement recovery
-   (recover): a statement whose compile fails, at any depth, is a failure,
-   and its placeholders (form-placeholders) stand in the view where it
-   would be, else a positionless `...` in a body; a top-level form whose
-   expansion fails, or a statement a macro made, fails as a whole top-level
-   form.  So one statement being typed (an auto-paired `()`) costs the rest
-   of its def, and of the buffer, neither its view nor its backend
-   diagnostics.  Macros run under
+   compile one at a time (compile-unit-forms) under compile recovery
+   (recover, COMPILE_RECOVERY in compiler/utils.py): a refused value, at
+   any depth, is a failure and stands as the Any value, so its statement
+   compiles as written; a statement that fails (its shape, a target, a
+   pattern) is a failure, and its placeholders (form-placeholders) and
+   value fillers (_value-fillers) stand in the view where it would be, else
+   a positionless `...` in a body.  A node a macro made is recorded at the
+   call whose position it was lent; one with no position fails what holds
+   it, and a top-level form whose expansion fails fails whole.  So one form
+   being typed (an auto-paired `()`) costs the rest of its statement, def
+   and buffer neither its view nor its backend diagnostics.  Macros run under
    fresh-modules with search-dirs (module-names' fourth item) searched
    before sys.path, so a relative require imports its package and a
    script's sibling module imports, and a module a require imported is
@@ -1088,29 +1133,38 @@
   (= body [])
   (= failures [])
   (= placeheld False)
-  ;; id -> each filler recover made, held so no id is reused.
+  ;; id -> each `...` filler recover made, held so no id is reused.
   (= fillers {})
-  (def recover [sexp error]
+  (def recover [sexp error kind]
     (nonlocal placeheld)
-    ;; A statement a macro made (its position lent by the call, or none) is
-    ;; code the user never wrote: it declines, so its failure goes to the
-    ;; statement around it, and at the top to compile-unit-forms, which
-    ;; reports the form as written.
-    (if (or (getattr sexp "lent_position" False) (not (getattr sexp "lineno" None)))
+    ;; A node with no position (data a macro returned that became a node
+    ;; with none) declines: its failure goes to the expression or statement
+    ;; around it, and at the top to compile-unit-forms, which reports the
+    ;; form as written.  One a macro made with its call's position lent is
+    ;; recorded there, at the call.
+    (if (not (getattr sexp "lineno" None))
         (raise error))
-    (.append failures (, sexp error))
-    ;; The table as it stands when the statement compiled.
-    (= table (.get scope "__macro_namespace"))
-    (= placeholders (form-placeholders sexp table))
-    (if placeholders
+    (_record-failure failures sexp error)
+    ;; A refused value stands as the Any value, so the statement around it
+    ;; keeps its body, returns, yields and bindings.
+    (if (== kind RECOVER-EXPRESSION)
         (do (= placeheld True)
-            (return placeholders)))
-    ;; A body Python cannot leave empty keeps a filler (_body-filler); the
-    ;; module's own top level drops it, so its text is that of the forms
-    ;; that compiled.
-    (= [filler reads-any] (_body-filler sexp table))
-    (if reads-any
-        (= placeheld True))
+            (return (_any-value))))
+    ;; A failed statement keeps the names it plainly binds
+    ;; (form-placeholders: the table as it stands when it compiled), never
+    ;; for one a macro made, whose names the user never wrote, and its
+    ;; returns and yields (_value-fillers).
+    (= placeholders (ife (getattr sexp "lent_position" False)
+                         []
+                         (form-placeholders sexp (.get scope "__macro_namespace"))))
+    (= stand-ins (+ placeholders (_value-fillers sexp)))
+    (if stand-ins
+        (do (= placeheld True)
+            (return stand-ins)))
+    ;; A body Python cannot leave empty keeps a `...` filler; the module's
+    ;; own top level drops it, so its text is that of the forms that
+    ;; compiled.
+    (= filler (_positionless (ast.Expr :value (ast.Constant :value Ellipsis))))
     (= (sub fillers (id filler)) filler)
     (return [filler]))
   (try
@@ -1124,7 +1178,7 @@
                            if (not-in (id statement) fillers)])
             ;; A form failing as a whole leaves the view with every stand-in
             ;; recover made in it, so it is reported alone, and failures
-            ;; never nest (_cursor-failure).
+            ;; never nest (_record-failure, _cursor-failure).
             (do (del (sub failures [: recorded None]))
                 (.append failures (, form error))
                 ;; The table as it stands after the form, before the next.
@@ -1280,12 +1334,12 @@
   (return pure-seen))
 
 (def _cursor-failure [compiled line col]
-  "The exception of compiled's failed statement or form (CompiledBuffer
-   failures) holding the 1-based line, code-point col, or None when none
-   did: the cursor's word then left the view with it, while a failure
-   elsewhere costs the cursor nothing, its statement being left out of the
-   view.  Failures never nest (a recovered statement fails nothing around
-   it), so at most one holds the cursor."
+  "The exception of compiled's failed expression, statement or form
+   (CompiledBuffer failures) holding the 1-based line, code-point col, or
+   None when none did: the cursor's word then left the view with it, while
+   a failure elsewhere costs the cursor nothing, its node being left out of
+   the view.  Failures never nest (_record-failure), so the one holding the
+   cursor is the innermost."
   (= position (, line col))
   (for [form error] in compiled.failures
     (if (and form.lineno

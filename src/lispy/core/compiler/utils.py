@@ -1,11 +1,45 @@
 import ast
 import contextlib
+import contextvars
 from collections import deque
 
 from lispy.core.compiler import features
 from lispy.core.errors import LispyCompileError, nesting_error
 from lispy.core.nodes import *
 from lispy.core.utils import augassignop_dict, boolop_dict, compare_dict
+
+# The compile recovery of the compile running in this context, or None: a
+# callable ``recover(sexp, error, kind)`` returning what stands in for
+# ``sexp``, whose compile raised ``error``, or raising to decline (the error
+# then goes on to the enclosing statement or expression). ``kind`` is
+# RECOVER_STATEMENT (a statement of a body or statement list, caught by
+# stmt_list_steps, any Exception; the stand-in is a list of statements) or
+# RECOVER_EXPRESSION (a loaded value, caught by expr_steps, a
+# LispyCompileError only; the stand-in is one expression node). Only the
+# LSP's form-by-form compile asks for one; core/macro.py sets it around
+# every compile, None by default, so a compile nested in one that recovers
+# (a require's import, a defmacro body) still stops at its first error.
+COMPILE_RECOVERY = contextvars.ContextVar("lispy_compile_recovery", default=None)
+RECOVER_STATEMENT = "statement"
+RECOVER_EXPRESSION = "expression"
+
+
+def recovering_p():
+    return COMPILE_RECOVERY.get() is not None
+
+
+def recovered(sexp, error, kind):
+    """What the running compile's recovery stands in for ``sexp`` (see
+    COMPILE_RECOVERY), or ``error`` raised when there is none or it declines.
+    The recovery compiles nothing of its own under recovery."""
+    recover = COMPILE_RECOVERY.get()
+    if recover is None:
+        raise error
+    token = COMPILE_RECOVERY.set(None)
+    try:
+        return recover(sexp, error, kind)
+    finally:
+        COMPILE_RECOVERY.reset(token)
 
 
 def paren_p(sexp):

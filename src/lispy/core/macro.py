@@ -8,8 +8,7 @@ from lispy.core.compiler.literal import (
     constant_compile,
     string_node_value,
 )
-from lispy.core.compiler.stmt import STATEMENT_RECOVERY
-from lispy.core.compiler.utils import compile_nesting_errors
+from lispy.core.compiler.utils import COMPILE_RECOVERY, compile_nesting_errors
 from lispy.core.errors import MACRO_CALL_POSITION, LispyCompileError
 from lispy.core.macro_table import MacroTable, find_entry, find_macro
 from lispy.core.meta_functions import defmacro_transform, require_transform
@@ -253,18 +252,18 @@ def macroexpand_then_compile(
     """Expand and compile each form in turn. With check_bindings, binding a
     name that is a macro in scope at that point is a compile error
     (check_binding); require turns it off for the import it generates and
-    runs at compile time. recover is the compile's STATEMENT_RECOVERY
-    (compiler/stmt.py), set here on every compile, so a compile a recovering
-    one runs (a require's import through compile_unit, a defmacro body)
-    never recovers."""
+    runs at compile time. recover is the compile's COMPILE_RECOVERY
+    (compiler/utils.py), set here on every compile, so a compile a
+    recovering one runs (a require's import through compile_unit, a
+    defmacro body) never recovers."""
     token = ACTIVE_MACROS.set(active_macro_kind(scope) if check_bindings else None)
-    recovery = STATEMENT_RECOVERY.set(recover)
+    recovery = COMPILE_RECOVERY.set(recover)
     try:
         return stmt_list_compile(
             sexp_list_expand(sexp_list, scope, include_meta=include_meta)
         )
     finally:
-        STATEMENT_RECOVERY.reset(recovery)
+        COMPILE_RECOVERY.reset(recovery)
         ACTIVE_MACROS.reset(token)
 
 
@@ -451,10 +450,11 @@ def compile_unit_forms(
     buffer while one form is being typed; every other entry point stops at
     the first error (compile_unit).
 
-    recover, when given, is each form's STATEMENT_RECOVERY
-    (compiler/stmt.py): a statement whose compile fails, at any depth, is
-    handed to it and the form goes on compiling, so a refusal costs only
-    its innermost statement; only an error it declines fails the form.
+    recover, when given, is each form's COMPILE_RECOVERY
+    (compiler/utils.py): a loaded expression refused at any depth, else the
+    statement whose compile fails, is handed to it and the form goes on
+    compiling, so a refusal costs only its innermost expression or
+    statement; only an error it declines fails the form.
     Macro expansion is a pass over a whole top-level form with no statement
     structure, so an expansion error always fails its form.
 

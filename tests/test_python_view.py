@@ -302,6 +302,98 @@ class TestFailures:
         compiled = pv.compile_buffer(src)
         assert [form.lineno for form, _ in compiled.failures] == [2]
 
+    @pytest.mark.parametrize(
+        ("src", "kept"),
+        [
+            ("(for x in (f ()) (yield x))", ["for x in f(V):", "    yield x"]),
+            ("(if (g ()) (return 1))", ["if g(V):", "    return 1"]),
+            ("(if (g ()) (= x 1) (= x 2))", ["if g(V):", "    x = 1", "    x = 2"]),
+            ("(= x (yield ()))", ["x = (yield V)"]),
+            ("(return (yield ()))", ["return (yield V)"]),
+        ],
+    )
+    def test_a_refused_value_keeps_its_statement(self, src, kept):
+        # Defect: a statement whose refused () is in an expression stands as
+        # `...`, dropping the returns, yields and bindings in it, so the
+        # backend reports false errors in user code ("None is not iterable"
+        # over a generator, a None operand, an undefined x).
+        compiled = pv.compile_buffer(f"(def f []\n  {src})")
+        lines = compiled.view.text.replace(pv.ANY_VALUE, "V").split("\n")
+        for line in kept:
+            assert "    " + line in lines
+        [(form, _)] = compiled.failures
+        assert isinstance(form, pv.Paren) and len(form) == 0
+
+    def test_a_refused_value_in_a_statement_a_macro_made_keeps_it(self):
+        # Defect: a statement a macro made (the if a when expands to)
+        # declines, so a () typed as its condition fails the whole def, which
+        # leaves the view as a stub and drops every diagnostic in it.
+        src = "(def f []\n  (when ()\n    (print undefined-name))\n  (return 1))"
+        compiled = pv.compile_buffer(src)
+        lines = compiled.view.text.split("\n")
+        assert "        print(undefined_name)" in lines and "    return 1" in lines
+        assert [(f.lineno, f.col_offset) for f, _ in compiled.failures] == [(2, 8)]
+
+    def test_a_failed_statement_a_macro_made_is_placed_at_the_call(self):
+        # Defect: a failed statement a macro made declines, so the def it
+        # sits in leaves the view, and with it every name the def binds.
+        src = "(defmacro mk [name] (return `(def ~name [] (while))))\n(mk q)\n(q)"
+        compiled = pv.compile_buffer(src)
+        assert "def q():" in compiled.view.text.split("\n")
+        assert [(f.lineno, f.col_offset) for f, _ in compiled.failures] == [(2, 0)]
+
+    def test_a_failed_statement_keeps_the_returns_and_yields_it_holds(self):
+        # Defect: a failed compound statement stands as `...`, so the
+        # function holding it is no generator and returns None.  A return
+        # in a def nested in it is that def's.
+        src = (
+            "(def gen [xs]\n"
+            "  (with [(open xs) as (f)]\n"
+            "    (yield 1)\n"
+            "    (def g [] (return 3))\n"
+            "    (return 2)))"
+        )
+        compiled = pv.compile_buffer(src)
+        gen = compiled.view.tree.body[-1]
+        assert [type(s).__name__ for s in gen.body] == ["Expr", "Return"]
+        assert isinstance(gen.body[0].value, pv.ast.Yield)
+
+    @pytest.mark.parametrize(
+        "src",
+        [
+            "(def f [] ^(g ()) ())",
+            "(deco (d ()) (def f [] ()))",
+            "(with [(open ()) as (f ())] 1)",
+        ],
+    )
+    def test_failures_never_nest(self, src):
+        # Defect: a def's body compiles before its annotation and
+        # decorators, so a failure in its body was recorded before the def's
+        # own, nested in it, and the cursor's failure there was the outer
+        # one.  Likewise a value recovered inside a statement that then
+        # fails on its own shape (a with's target).
+        failures = pv.compile_buffer(f"(def outer []\n  {src}\n  1)").failures
+        assert failures
+        spans = [
+            ((f.lineno, f.col_offset), (f.end_lineno, f.end_col_offset))
+            for f, _ in failures
+        ]
+        nested = [
+            (inner, outer)
+            for inner in spans
+            for outer in spans
+            if inner != outer and outer[0] <= inner[0] and inner[1] <= outer[1]
+        ]
+        assert nested == []
+
+    def test_a_pattern_is_never_stood_in_for(self):
+        # A stand-in value in a pattern would be a capture pattern, which
+        # matches what the literal the user typed never does.
+        src = '(match x\n  (case b"\xe9" 1)\n  (case _ 2))'
+        compiled = pv.compile_buffer(src)
+        assert [f.lineno for f, _ in compiled.failures] == [1]
+        assert "case" not in compiled.view.text
+
     def test_a_defmacro_body_never_recovers(self):
         # Defect: the LSP's recovery reaches the compile of a defmacro body,
         # which then succeeds past the error and defines a macro that every
@@ -334,14 +426,14 @@ FAILED_FORMS = """"Doc."
 (from __future__ [annotations])
 (def f [x ^int y :z 1 *a :k 2 **kw])
 (async-def af [p])
-(class C [(while)]
+(class C [:metaclass]
   (def m [self] 1))
 (deco d (def h [a]))
 (def g[T] [])
 (def bad-params [:x 1 y])
-(= v (while))
-(= a.b (while))
-(defmacro mac [x] (return `(def ~x [] (while))))
+(= v)
+(= a.b)
+(defmacro mac [x] (return `(def ~x [:y] 1)))
 (mac q)
 (def when [] 1)
 (= ok 1)
@@ -397,7 +489,7 @@ class TestFailedForms:
         # Defect: only the first target of (= a b v) (a = b = v) is
         # declared, so b is a false "is not defined" at its uses; an
         # annotation is no target.
-        view = view_of("(= a b (while))\n(= t ^int (while))\n(print a b t)")
+        view = view_of("(= a b 1 2)\n(= t ^int 1 2)\n(print a b t)")
         assert module_bindings(view) == [
             ("Assign", "a"),
             ("Assign", "b"),
@@ -449,8 +541,8 @@ class TestFailedForms:
         view = view_of(src)
         start = locate(view.text, "v = ___lpy_any_value")
         assert pv.lpy_range(view, src, start, plus(start, 1)) == (
-            locate(src, "v (while)"),
-            plus(locate(src, "v (while)"), 1),
+            locate(src, "v)"),
+            plus(locate(src, "v)"), 1),
         )
         plumbing = [
             gen_range(view.text, "___lpy_any", nth)

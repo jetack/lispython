@@ -7,7 +7,6 @@ convention is stated in expr.py's module docstring). ``stmt_compile`` and
 """
 
 import ast
-import contextvars
 from collections import deque
 from functools import reduce
 from itertools import islice
@@ -44,7 +43,12 @@ from lispy.core.utils import *
 
 
 def expr_wrapper(sexp):
-    return ast.Expr(value=(yield expr_steps(sexp)), **sexp.position_info)
+    # An expression statement is not recovered as a value: a stand-in there
+    # is an unused expression (a checker's warning on the user's form), and
+    # its statement's recovery stands in for it as well.
+    return ast.Expr(
+        value=(yield expr_steps(sexp, recoverable=False)), **sexp.position_info
+    )
 
 
 def do_p(sexp):
@@ -574,7 +578,8 @@ def literal_pattern_expr(sexp):
     elif constant_p(sexp) and atom_text(sexp) not in SPECIAL_CONSTANTS:
         expr = number_pattern_expr(sexp.value, sexp)
     else:
-        return (yield expr_steps(sexp))
+        # A stand-in name here would be a capture pattern.
+        return (yield expr_steps(sexp, recoverable=False))
     if expr is None:
         raise form_error(sexp, f"can sign only a number literal, got {sexp}", "pattern")
     return expr
@@ -1108,15 +1113,6 @@ def required_body_steps(sexp, body):
 # The end of an operand iterator in stmt_list_steps.
 _DONE = object()
 
-# The statement recovery of the compile running in this context, or None:
-# a callable ``recover(sexp, error)`` returning the statements that stand in
-# for ``sexp``, a statement whose compile raised ``error``, or raising to
-# decline (the error then fails the enclosing statement). Only the LSP's
-# form-by-form compile asks for one; core/macro.py sets it around every
-# compile, None by default, so a compile nested in one that recovers (a
-# require's import, a defmacro body) still stops at its first error.
-STATEMENT_RECOVERY = contextvars.ContextVar("lispy_statement_recovery", default=None)
-
 
 def stmt_list_steps(sexp_list):
     """The statements of ``sexp_list``, compiled in order; a form compiling to
@@ -1129,8 +1125,11 @@ def stmt_list_steps(sexp_list):
 
     Every body and statement list compiles here, so a statement that fails
     is caught here, by the innermost list holding it: with no
-    STATEMENT_RECOVERY the error goes on up (every entry point but the
-    LSP's), else the recovery's statements take its place.
+    COMPILE_RECOVERY (compiler/utils.py) the error goes on up (every entry
+    point but the LSP's), else the recovery's statements take its place. A
+    refused loaded expression is recovered before it gets here (expr_steps),
+    so what fails here is the statement's own shape, a target, a pattern or
+    an expression statement's own expression.
     """
     stmts = []
     pending = [iter(sexp_list)]
@@ -1145,15 +1144,9 @@ def stmt_list_steps(sexp_list):
         try:
             stmt = yield stmt_steps(sexp)
         except Exception as error:
-            recover = STATEMENT_RECOVERY.get()
-            if recover is None:
+            if not recovering_p():
                 raise
-            # The recovery compiles nothing of its own under recovery.
-            token = STATEMENT_RECOVERY.set(None)
-            try:
-                stmt = recover(sexp, error)
-            finally:
-                STATEMENT_RECOVERY.reset(token)
+            stmt = recovered(sexp, error, RECOVER_STATEMENT)
         if isinstance(stmt, list):
             stmts.extend(stmt)
         else:
