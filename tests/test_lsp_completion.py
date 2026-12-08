@@ -1569,32 +1569,52 @@ MANY_NAMES = "".join(f"(= item-{i:04} {i})\n" for i in range(1500)) + (
 )
 
 
+def ranked(items):
+    """The (label, sortText) of items in the order an editor lists them."""
+    return sorted(
+        ((item.label, item.sort_text) for item in items),
+        key=lambda pair: (pair[1] or pair[0], pair[0]),
+    )
+
+
 @pytest.mark.parametrize(
-    "defs, first, then, expected",
+    "source, first, then, expected",
     [
         (
-            "(= my-alpha 1)\n(= my-beta 2)\n(= my_gamma 3)\n(= mz 4)\n",
+            "(= my-alpha 1)\n(= my-beta 2)\n(= my_gamma 3)\n(= mz 4)\n(print {}|)",
             "m",
             "my-",
             {"my-alpha", "my-beta", "my-gamma"},
         ),
-        (MANY_NAMES, "i", "item-1", {"item-1000", "item-1499"}),
+        (MANY_NAMES + "(print {}|)", "i", "item-1", {"item-1000", "item-1499"}),
+        (
+            "(class X []\n  (= Foo 1)\n  (= foo 2)\n  (= fob 3))\n"
+            "(= x (X))\n(print x.{}|)",
+            "f",
+            "foo",
+            {"Foo", "foo"},
+        ),
     ],
-    ids=["shared prefix", "many names"],
+    ids=["shared prefix", "many names", "ranked"],
 )
 def test_a_kept_answer_offers_what_a_fresh_request_does(
-    merged, backend_requests, answer_at, defs, first, then, expected
+    merged, real_backends, backend_requests, answer_at, source, first, then, expected
 ):
-    # Defect: the backend's answer at a shorter word is not a superset of
-    # its answer at the longer one (a capped list, or a filter that is not
-    # by prefix), so reusing it offers other names than asking again.
-    source = defs + "(print {}|)"
+    # Defect: the backend's answer at a shorter word is not its answer at
+    # the longer one, filtered (a capped list, a filter that is not by
+    # prefix, or items ranked by the typed word), so reusing it offers
+    # other names, or selects another one first, than asking again.  ty
+    # ranks and cuts by the word (backend.COMPLETIONS_PER_WORD): its answer
+    # is never kept, so the second word asks again.
+    per_word = real_backends.name in backend.COMPLETIONS_PER_WORD
     backend_requests.sent.clear()
     answer_at(source.format(first))
-    reused = set(by_label(answer_at(source.format(then)).items))
-    assert len(backend_requests.sent) == 1  # the second one was reused
+    reused = ranked(answer_at(source.format(then)).items)
+    sent = len(backend_requests.sent)
     server.completion_cache.invalidate()
-    fresh = set(by_label(answer_at(source.format(then)).items))
-    assert len(backend_requests.sent) == 2
-    assert expected <= fresh
+    fresh = ranked(answer_at(source.format(then)).items)
+    assert expected <= {label for label, _ in fresh}
     assert reused == fresh
+    # The second word was answered from the kept one, except under ty.
+    assert sent == (2 if per_word else 1)
+    assert len(backend_requests.sent) == sent + 1

@@ -2667,6 +2667,68 @@ class TestShadows:
             "python-interpreter-path": '/py "x"\\ 😀',
         }
 
+    def ty_config(self, project, root, **settings):
+        path = pv.write_ty_config(str(project), str(root), **settings)
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+
+    def test_ty_config_takes_the_projects_severities_never_its_paths(self, tmp_path):
+        # Defects: the project's rule severities never reach ty; a path or
+        # another table (environment, src, overrides) is copied, so ty reads
+        # the project's directories instead of the view's; a severity ty
+        # refuses is copied, so ty drops the whole file with the search
+        # paths; ty.toml does not win over [tool.ty]; the view root is a
+        # first-party root (ty then searches it beside extra-paths); or a
+        # path TOML must escape breaks the file.
+        project, root = tmp_path / 'p "q" \\ é', tmp_path / "view"
+        project.mkdir()
+        (project / "ty.toml").write_text(
+            "[environment]\n"
+            'extra-paths = ["/not/the/view"]\n'
+            'python = "/other/python"\n'
+            "[src]\n"
+            'include = ["lib"]\n'
+            "[rules]\n"
+            'possibly-unresolved-reference = "warn"\n'
+            'unresolved-import = "loud"\n'
+            "division-by-zero = 1\n"
+            'all = "error"\n'
+            "[[overrides]]\n"
+            'include = ["tests/**"]\n'
+        )
+        assert self.ty_config(project, root) == {
+            "environment": {
+                "python": sys.executable,
+                "root": [],
+                "extra-paths": [str(root), str(project)],
+            },
+            "rules": {"possibly-unresolved-reference": "warn", "all": "error"},
+        }
+        (project / "pyproject.toml").write_text(
+            '[tool.ty.rules]\nunresolved-reference = "ignore"\n'
+        )
+        assert self.ty_config(project, root)["rules"] == {
+            "possibly-unresolved-reference": "warn",
+            "all": "error",
+        }
+        (project / "ty.toml").unlink()
+        assert self.ty_config(project, root)["rules"] == {
+            "unresolved-reference": "ignore"
+        }
+        # A malformed file is no settings, never a failed write.
+        (project / "pyproject.toml").write_text("[tool.ty\n")
+        assert self.ty_config(project, root)["rules"] == {}
+
+    def test_ty_config_checks_nothing_without_diagnostics(self, tmp_path):
+        # Defect: with pythonDiagnostics false ty still checks every open
+        # buffer at the project's severities, for nobody.
+        project, root = tmp_path / "project", tmp_path / "view"
+        project.mkdir()
+        (project / "ty.toml").write_text('[rules]\nunresolved-reference = "error"\n')
+        config = self.ty_config(project, root, check_types=False)
+        assert config["rules"] == {"all": "ignore"}
+        assert config["environment"]["extra-paths"] == [str(root), str(project)]
+
     def test_a_refused_pyrefly_config_keeps_the_views_own_settings(
         self, tmp_path, caplog
     ):

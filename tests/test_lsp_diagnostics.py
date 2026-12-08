@@ -2233,6 +2233,7 @@ def test_a_config_that_breaks_later_is_told_at_the_next_start(tmp_path, monkeypa
 UNDEFINED_NAME = {
     "basedpyright": ("reportUndefinedVariable", '"undefined-name" is not defined'),
     "pyrefly": ("unknown-name", None),
+    "ty": ("unresolved-reference", None),
 }
 
 
@@ -2517,18 +2518,25 @@ PER_TOOL = (
     "(print undefined-a) ; pyrefly: ignore[unknown-name, bad-call]\n"
     "(print undefined-b) ;pyrefly:ignore\n"
     "(print undefined-c) ; pyright: ignore\n"
+    "(print undefined-d) ; ty: ignore[unknown-name]\n"
 )
 
 
 @pytest.mark.parametrize(
     "name, kept",
-    [("pyrefly", [3]), ("basedpyright", [1, 2]), ("fake", [1, 2])],
+    [
+        ("pyrefly", [3, 4]),
+        ("basedpyright", [1, 2, 4]),
+        ("ty", [1, 2, 3]),
+        ("fake", [1, 2, 4]),
+    ],
 )
 def test_each_backend_honours_only_its_own_suppressions(monkeypatch, name, kept):
-    # Defects: pyrefly's own ; pyrefly: ignore comments are ignored, so a
-    # pyrefly user cannot silence a line; or a ; pyright: ignore silences
-    # pyrefly (or the reverse), which the tool itself never does, so the
-    # same line reads differently in the editor and under the tool.
-    published = [("unknown-name", f"undefined_{c}") for c in "abc"]
+    # Defects: a backend's own ; pyrefly: ignore or ; ty: ignore comments
+    # are ignored, so its user cannot silence a line; or a ; pyright:
+    # ignore silences pyrefly (or the reverse), which the tool itself never
+    # does, so the same line reads differently in the editor and under the
+    # tool.
+    published = [("unknown-name", f"undefined_{c}") for c in "abcd"]
     found = survivors(monkeypatch, published, PER_TOOL, name)
     assert [line for _, line in found] == kept

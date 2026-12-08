@@ -9,10 +9,10 @@ nox.options.default_venv_backend = "uv"
 PYTHONS = ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
 
-# Both backends (basedpyright: lsp, pyrefly: lsp-pyrefly), so every
-# real-backend test runs. The CI test job runs the same extras
+# Every backend (basedpyright: lsp, pyrefly: lsp-pyrefly, ty: lsp-ty), so
+# every real-backend test runs. The CI test job runs the same extras
 # (tests/test_ci_workflow.py).
-EXTRAS = ["dev", "lsp", "lsp-pyrefly"]
+EXTRAS = ["dev", "lsp", "lsp-pyrefly", "lsp-ty"]
 
 
 @nox.session(python=PYTHONS)

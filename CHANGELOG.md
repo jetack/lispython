@@ -57,6 +57,13 @@ follows [Semantic Versioning](https://semver.org/).
   reported. Setting the `pythonDiagnostics` initializationOption (default
   `true`) to `false` turns them off; the backend then starts only on the
   first request that needs it (completion, hover, definition).
+- LSP: ty as a Python backend (the `lsp-ty` extra), run only when the
+  `backend` initializationOption is `"ty"`, never as a default. Its rule
+  severities come from the project's `ty.toml` `[rules]`, else
+  `[tool.ty.rules]` in `pyproject.toml` (severities only; paths and other
+  tables ignored), and `; ty: ignore[rule, ...]` silences a line. ty has no
+  per-directory search path, so a script's import of a module beside it
+  (outside the project's import roots) may show as unresolved.
 - A Pygments lexer for lispython (`lispy.highlight.LispythonLexer`),
   registered through the `pygments.lexers` entry point under the aliases
   `lispython` and `lpy` and the `*.lpy` filename, so Markdown fences, Sphinx
