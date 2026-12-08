@@ -3,7 +3,7 @@
 A test whose defect does not depend on the backend runs on every installed
 one; ``on(name, ...)`` narrows it: to basedpyright for a behaviour only it
 has (its definition walk-up, incomplete lists, keyword items, its label
-shapes), or away from ty for a search environment it lacks. ``once`` marks a
+shapes, a file-link script's own search list). ``once`` marks a
 test that never asks a real one (an off backend, a stubbed answer): it runs
 on the backend the server picks by default (conftest skips it on the
 others).
@@ -11,16 +11,15 @@ others).
 
 import pytest
 
-# Every key of lispy.lsp.backend.BACKENDS: its DEFAULT_BACKENDS first, in
-# their order, then ty, which runs only when the setting names it (a test
-# pins both); not imported, so collecting the tests never loads the LSP.
-REAL_BACKENDS = ("basedpyright", "pyrefly", "ty")
+# Every key of lispy.lsp.backend.BACKENDS, in DEFAULT_BACKENDS order (a test
+# pins it); not imported, so collecting the tests never loads the LSP.
+REAL_BACKENDS = ("ty", "basedpyright", "pyrefly")
 
 # The real backends that give a search environment its own search list
-# (pyright's executionEnvironments, pyrefly's nested pyrefly.toml): a test of
-# a script directory's own list runs on these. ty has none
-# (test_ty_has_no_per_directory_search_path).
-SEARCH_ENVIRONMENT_BACKENDS = ("basedpyright", "pyrefly")
+# (ty's nested ty.toml in a workspace folder, pyright's
+# executionEnvironments, pyrefly's nested pyrefly.toml): a test of a script
+# directory's own list runs on these.
+SEARCH_ENVIRONMENT_BACKENDS = ("ty", "basedpyright", "pyrefly")
 
 # The marker of a test that runs once, on the default backend.
 ONCE_MARKER = "lsp_backend_once"

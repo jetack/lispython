@@ -1,5 +1,5 @@
-;; The Python backend client: one Python language server (basedpyright,
-;; pyrefly, or ty when named) per project, run as a subprocess LSP over the
+;; The Python backend client: one Python language server (ty, basedpyright
+;; or pyrefly) per project, run as a subprocess LSP over the
 ;; project's view root (python_view.lpy), so lispython's LSP can ask it about
 ;; the compiled buffer (design: the vault page "LSP Python Delegation").
 ;;
@@ -120,17 +120,18 @@
 ;; Backend name -> a function giving its argv, or None when it is not
 ;; installed.  "off" is the name of no backend.  A test adds a fake backend
 ;; here (any LSP over stdio).  With no backend setting, the first installed
-;; of DEFAULT-BACKENDS runs (resolve-backend): basedpyright, because pyrefly
-;; has no per-file search path (a file-link script's imports resolve wrongly
-;; under it; pyright gives each script its own executionEnvironment) and
-;; reports more false positives on unannotated code; pyrefly starts faster
-;; and takes about a third of the memory.  ty runs only when the setting
-;; names it, never as a default even when it is the only one installed: it
-;; has no per-directory or per-file search path at all (every module gets
-;; the default list, so a script's sibling imports resolve wrongly), and
-;; its 1.x releases are young.
+;; of DEFAULT-BACKENDS runs (resolve-backend): ty first, because it starts
+;; and answers several times faster at a fraction of the memory (numpy
+;; project, real LSP: first completion 0.53-0.62 s against basedpyright's
+;; 2.7-2.8 s, warm completion about 40 ms against 360 ms, diagnostics after
+;; an edit about 8 ms against 280 ms; first completion in a 3.9k-line file
+;; 4.4 s against 8.6 s); basedpyright next, which alone gives a file-link
+;; script its own search list (executionEnvironments rooted at a file) and
+;; is stricter on unannotated None and unbound names; pyrefly last, which
+;; has no per-file search list either and reports more false positives on
+;; unannotated code.
 (= OFF "off")
-(= DEFAULT-BACKENDS (, "basedpyright" "pyrefly"))
+(= DEFAULT-BACKENDS (, "ty" "basedpyright" "pyrefly"))
 (= BACKENDS {"basedpyright" _basedpyright-argv
              "pyrefly" _pyrefly-argv
              "ty" _ty-argv})
@@ -207,7 +208,8 @@
   (return (.get CONFIG-WRITERS name write-pyright-config)))
 
 ;; Backend name -> the name of the config files its writer writes in the
-;; view root (the root's, and pyrefly's nested ones, python_view.config-files);
+;; view root (the root's, and pyrefly's and ty's nested ones,
+;; python_view.config-files);
 ;; any other name (a test's fake) takes pyrightconfig.json, as in
 ;; CONFIG-WRITERS.
 (= CONFIG-FILES {"basedpyright" PYRIGHT-CONFIG
@@ -217,6 +219,31 @@
 (def config-file [name]
   "The name of backend name's config files in a view root."
   (return (.get CONFIG-FILES name PYRIGHT-CONFIG)))
+
+;; Backends whose search environments are workspace folders: ty reads a
+;; ty.toml only at the root of a workspace folder, so the directory of each
+;; nested config file is announced as a folder of its own (at initialize,
+;; then through didChangeWorkspaceFolders), or its search list is never read.
+(= ENVIRONMENT-FOLDERS (frozenset ["ty"]))
+
+(def environment-folders [view-root name config-texts]
+  "The workspace folders of backend name's process over view-root: the
+   view root, then, for an ENVIRONMENT-FOLDERS backend, the directory of
+   every nested config file of config-texts (path -> text, the files
+   BackendClient._read-configs found), sorted.  The one home of the folder
+   list, read at start and on every config change, so both agree."
+  (= root (osp.abspath (os.fspath view-root)))
+  (if (not-in name ENVIRONMENT-FOLDERS)
+      (return [root]))
+  (return (+ [root] (sorted {, (osp.dirname path) for path in config-texts
+                             if (!= (osp.dirname path) root)}))))
+
+(def _workspace-folder [root path]
+  "The WorkspaceFolder of directory path of view root root: the root is
+   lispython-view, a nested one is named by its path below the root."
+  (= name (ife (== path root) "lispython-view"
+               (+ "lispython-view/" (.replace (osp.relpath path root) os.sep "/"))))
+  (return (lsp.WorkspaceFolder :uri (.as-uri (pathlib.Path path)) :name name)))
 
 ;; Backends whose definition answer for a name with no declarations walks up
 ;; the parse tree to the enclosing call or operator and answers for it
@@ -377,8 +404,8 @@
 (def _client-capabilities []
   "What lispython's LSP asks a backend for: completion, hover, signature
    help, definition and references over full-text sync, its configuration,
-   and file changes notified by the client (dynamic registration), so the
-   backend does not watch the view root itself."
+   workspace folders, and file changes notified by the client (dynamic
+   registration), so the backend does not watch the view root itself."
   (return
     (lsp.ClientCapabilities
       :text-document (lsp.TextDocumentClientCapabilities
@@ -414,6 +441,8 @@
                                                             lsp.DiagnosticTag.Deprecated])))
       :workspace (lsp.WorkspaceClientCapabilities
                    :configuration True
+                   ;; A search environment's folder (ENVIRONMENT-FOLDERS).
+                   :workspace-folders True
                    :did-change-watched-files (lsp.DidChangeWatchedFilesClientCapabilities
                                                :dynamic-registration True)))))
 
@@ -727,6 +756,41 @@
     (return {path (read-quietly path)
              for path in (config-files self.view-root (config-file self.name))}))
 
+  (def _folders [self config-texts]
+    "The WorkspaceFolders of the backend's process while the view root's
+     config files are config-texts (environment-folders)."
+    (= root (osp.abspath (os.fspath self.view-root)))
+    (return [(_workspace-folder root path)
+             for path in (environment-folders root self.name config-texts)]))
+
+  (def _announce-folders [self known texts]
+    "Tell the running backend the workspace folders that the config files
+     going from known to texts (path -> text) add and remove, if any, then
+     reopen each document it has open in one of them (the same text, at a
+     new version): ty keeps an open document in the folder it was opened
+     under, so one opened before its folder came (a buffer opened in a new
+     script directory, whose sweep runs while it reaches the backend) is
+     checked by no folder until it is opened again."
+    (= root (osp.abspath (os.fspath self.view-root)))
+    (= before (environment-folders root self.name known))
+    (= after (environment-folders root self.name texts))
+    (= added [path for path in after if (not-in path before)])
+    (= removed [path for path in before if (not-in path after)])
+    (if (not (or added removed))
+        (return))
+    (.workspace-did-change-workspace-folders self._client
+      (lsp.DidChangeWorkspaceFoldersParams
+        :event (lsp.WorkspaceFoldersChangeEvent
+                 :added [(_workspace-folder root path) for path in added]
+                 :removed [(_workspace-folder root path) for path in removed])))
+    (= moved (+ added removed))
+    (for [lpy-uri doc] in (list (.items self._docs))
+      (= path (to-fs-path (sub doc 0)))
+      (if (and (is-not path None)
+               (any ((below-p path directory) for directory in moved)))
+          (do (._close-backend-copy self lpy-uri)
+              (._sync self lpy-uri (sub doc 2) :origin (sub doc 3))))))
+
   (async-def _sweep-view-root [self :start False]
     "_prepare-view-root in a thread, holding _sweep-lock, over the open
      documents' paths, read on the loop once the lock is taken, since
@@ -776,7 +840,7 @@
                  ;; gives as long as nothing else holds the pipe's write end.
                  :process-id (os.getpid)
                  :root-uri root-uri
-                 :workspace-folders [(lsp.WorkspaceFolder :uri root-uri :name "lispython-view")]
+                 :workspace-folders (._folders self self._config-texts)
                  :capabilities (_client-capabilities)))
              START-TIMEOUT))
     (.initialized client (lsp.InitializedParams))
@@ -1207,7 +1271,9 @@
   (async-def saved [self *lpy-uris]
     "Documents lpy-uris were saved: file-saved, then, when that changed the
      view root's config files (one written or rewritten, one removed), tell
-     the running backend each that changed and call on-view-prepared.  A
+     the running backend the workspace folders that adds or removes
+     (_announce-folders), then each file that changed, and call
+     on-view-prepared.  A
      running backend reads its config at start and when told a file
      changed, then republishes its open documents; it never re-reads it on
      its own.  A save during a start is replayed through here once it runs
@@ -1227,6 +1293,9 @@
     (if (or (not self.running) (not changes))
         (return))
     (= self._config-texts texts)
+    ;; Folders first: a new folder's config file must already be the
+    ;; backend's when it hears the file changed.
+    (._announce-folders self known texts)
     (.workspace-did-change-watched-files self._client
       (lsp.DidChangeWatchedFilesParams :changes changes))
     (._tell-input-changed self None)

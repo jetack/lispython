@@ -2091,6 +2091,9 @@
 (= PYREFLY-CONFIG "pyrefly.toml")
 (= TY-CONFIG "ty.toml")
 (= _ROOT-FILES (frozenset [_LOCK-NAME PYRIGHT-CONFIG PYREFLY-CONFIG TY-CONFIG]))
+;; The config files a search environment's view directory gets (pyrefly's,
+;; ty's; pyright's environments live in the root file).
+(= _NESTED-CONFIGS (, PYREFLY-CONFIG TY-CONFIG))
 
 (def _lock-fd [fd]
   "Take an exclusive lock on the open file fd, waiting for it."
@@ -3418,7 +3421,7 @@
    first environment holding a file (pyright) finds the nearest, and a
    config's text does not change with dict order.  The one home of which
    environments the configs get (pyright's executionEnvironments,
-   pyrefly's nested pyrefly.toml)."
+   pyrefly's nested pyrefly.toml, ty's nested ty.toml)."
   (= found [])
   (for [env-root dirs] in (.items (or environments {}))
     (= view-dir (or (_view-dir project-root root env-root)
@@ -3435,15 +3438,16 @@
 (def _view-own-files [project-root root environments]
   "The view's own files, which no shadow writer links over or removes: the
    view root's (_ROOT-FILES), its directory of outside shadows
-   (_OUTSIDE-DIR), and the nested pyrefly.toml of each search environment
-   (search-environments), which a project file of that name in an
-   overlaid package (a project inside a package overlays the project root)
-   would otherwise replace."
+   (_OUTSIDE-DIR), and the nested pyrefly.toml and ty.toml of each search
+   environment (search-environments), which a project file of that name in
+   an overlaid package (a project inside a package overlays the project
+   root) would otherwise replace."
   (return (frozenset (+ [(osp.join root name) for name in _ROOT-FILES]
                         [(osp.join root _OUTSIDE-DIR)]
-                        [(osp.join view-dir PYREFLY-CONFIG)
+                        [(osp.join view-dir name)
                          for [view-dir _] in (search-environments project-root root
-                                                                  environments)]))))
+                                                                  environments)
+                         for name in _NESTED-CONFIGS]))))
 
 (def config-files [view-root name]
   "Every config file named name of view-root (a backend's, CONFIG-FILES in
@@ -3662,19 +3666,19 @@
 ;; fixed and broken again is told again.
 (= _MALFORMED-PYREFLY {})
 
-(def _write-nested-configs [root nested]
-  "Make the nested pyrefly.toml files of view root root (held locked) be
-   nested, path -> text: write each that changed, and remove every other
-   nested pyrefly.toml (config-files: regular files in real directories,
-   never through a link), so a directory that stopped being a search
-   environment no longer reads one.  A failure is logged and skipped, as a
-   shadow's is."
+(def _write-nested-configs [root name nested]
+  "Make the nested config files named name (pyrefly.toml, ty.toml) of view
+   root root (held locked) be nested, path -> text: write each that
+   changed, and remove every other nested file of that name (config-files:
+   regular files in real directories, never through a link), so a
+   directory that stopped being a search environment no longer reads one.
+   A failure is logged and skipped, as a shadow's is."
   (for [path text] in (.items nested)
     (try
       (_write-if-changed root path text)
       (except [OSError as e]
         (.warning logger "lispython view: cannot write %s: %s" path e))))
-  (for path in (config-files root PYREFLY-CONFIG)
+  (for path in (config-files root name)
     (if (not (or (in path nested) (== (osp.dirname path) root)))
         (try
           (_check-in-root root (osp.dirname path))
@@ -3784,7 +3788,7 @@
       (= (sub nested (osp.join view-dir PYREFLY-CONFIG))
          (_pyrefly-toml (| rules {"search-path" env-paths
                                   "python-interpreter-path" interpreter}))))
-    (_write-nested-configs root nested)
+    (_write-nested-configs root PYREFLY-CONFIG nested)
     (= (sub _PYREFLY-FALLBACKS root)
        (ife (and check-types (is-not reason None)) (PyreflyFallback reason source) None)))
   (return path))
@@ -3840,28 +3844,39 @@
    exactly the search paths, then the interpreter's site-packages and the
    stdlib), the default search paths (_search-paths, as extra-paths), and
    the project's rule severities (_project-ty-rules); check-types false
-   writes only all = \"ignore\".  environments and file-environments are
-   unused: ty has no per-directory or per-file search environment
-   ([[overrides]] takes only rules, a nested ty.toml is not read), so every
-   module gets the default list and a script's sibling import or a search
-   dir such as src/pkg/my-res may be a false unresolved import under ty
-   (its documented limit; test_ty_has_no_per_directory_search_path fails
-   once a release supports one).  A view root that overlaps the project is
-   a ValueError; the write holds the view root's lock.  Returns the path."
+   writes only all = \"ignore\".  ty reads a ty.toml only at the root of a
+   workspace folder, never a nested one of a plain directory, so each
+   search environment (search-environments) gets a ty.toml of its own in
+   its view directory, the same settings with that environment's search
+   paths, which the backend client announces as a workspace folder
+   (backend.lpy, ENVIRONMENT-FOLDERS); a nested one no environment has any
+   more is removed.  file-environments is unused: [[overrides]] takes only
+   rules and a workspace folder is a directory, so a file-link script
+   takes its directory's list, as under pyrefly (see write-pyrefly-config:
+   a false unresolved import under ty only, never in the script's own
+   compile).  A view root that overlaps the project is a ValueError; the
+   writes hold the view root's lock.  Returns the root file's path
+   (config-files lists them all)."
   (_refuse-overlap project-root view-root)
   (= project-root (osp.abspath project-root))
   (= root (osp.abspath (os.fspath view-root)))
-  (= environment {"python" (getattr view-root "python" sys.executable)
-                  "root" []
-                  "extra-paths" (_search-paths project-root root
-                                               (default-search-dirs project-root))})
+  (= python (getattr view-root "python" sys.executable))
   ;; Every server of the project shares the view root: two run with
   ;; different pythonDiagnostics, the last to write decides its checking.
   (= rules (ife check-types (_project-ty-rules project-root) {"all" "ignore"}))
-  (= text (+ (.join "\n" (+ (_toml-table "environment" environment)
-                            (_toml-table "rules" rules)))
-             "\n"))
+
+  (def ty-toml [paths]
+    (= environment {"python" python "root" [] "extra-paths" paths})
+    (return (+ (.join "\n" (+ (_toml-table "environment" environment)
+                              (_toml-table "rules" rules)))
+               "\n")))
+
+  (= text (ty-toml (_search-paths project-root root (default-search-dirs project-root))))
+  (= nested {(osp.join view-dir TY-CONFIG) (ty-toml env-paths)
+             for [view-dir env-paths] in (search-environments project-root root
+                                                              environments)})
   (= path (osp.join root TY-CONFIG))
   (with [(_view-root-lock root)]
-    (_write-if-changed root path text))
+    (_write-if-changed root path text)
+    (_write-nested-configs root TY-CONFIG nested))
   (return path))

@@ -38,7 +38,7 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: false
-      - run: uv run --frozen --python ${{ matrix.python }} --extra dev --extra lsp --extra lsp-pyrefly --extra lsp-ty --extra lsp-ruff pytest
+      - run: uv run --frozen --python ${{ matrix.python }} --extra dev --extra lsp --extra lsp-basedpyright --extra lsp-pyrefly --extra lsp-ruff pytest
 
   build:
     if: startsWith(github.ref, 'refs/tags/v')

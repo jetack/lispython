@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import pathlib
-import re
 import signal
 import subprocess
 import sys
@@ -200,9 +199,10 @@ def fake_argv(fake_script):
 
 @pytest.fixture
 def fake_default(monkeypatch, fake_argv):
-    """The fake stands for basedpyright, the default backend (pyrefly is made
-    not installed, so it is not the fallback), so Backends resolves to it
-    whatever is installed."""
+    """The fake stands for basedpyright, the default backend (ty, which comes
+    before it, and pyrefly are made not installed), so Backends resolves to
+    it whatever is installed."""
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: fake_argv)
 
@@ -265,12 +265,19 @@ def kill_quietly(pid):
 
 
 def test_backend_setting(monkeypatch):
-    # Defects: with no setting, pyrefly runs where basedpyright is installed
-    # too (its imports of a file-link script resolve wrongly), or the default
-    # picks a backend that is not installed; or an explicit backend that is
-    # missing falls back to another one.
+    # Defects: with no setting, ty is not the one picked where it is
+    # installed beside the others, pyrefly runs where basedpyright is
+    # installed too (its imports of a file-link script resolve wrongly), or
+    # the default picks a backend that is not installed; or an explicit
+    # backend that is missing falls back to another one.
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: ["ty", "server"])
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: ["node", "bp"])
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: ["pyrefly", "lsp"])
+    assert backend.resolve_backend(None) == "ty"
+    assert backend.resolve_backend({"backend": None}) == "ty"
+    assert backend.resolve_backend({"backend": "basedpyright"}) == "basedpyright"
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
+    assert backend.resolve_backend({"backend": "ty"}) == "off"
     assert backend.resolve_backend(None) == "basedpyright"
     assert backend.resolve_backend({"backend": None}) == "basedpyright"
     assert backend.resolve_backend({"backend": "pyrefly"}) == "pyrefly"
@@ -292,17 +299,16 @@ def test_the_real_backend_tests_cover_every_backend():
     assert set(REAL_BACKENDS) == set(backend.BACKENDS)
 
 
-def test_ty_runs_only_when_named(monkeypatch):
-    # Defect: ty is picked with no backend setting, even as the only
-    # installed backend (its imports of a script's siblings resolve wrongly:
-    # it has no per-directory search path), or naming it does not run it.
+def test_every_backend_is_a_default_in_order(monkeypatch):
+    # Defects: a backend runs only when named (ty, before it got per-directory
+    # search paths), or the default order is not ty, basedpyright, pyrefly:
+    # with only pyrefly and ty installed, pyrefly would win.
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: None)
-    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
+    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: ["pyrefly", "lsp"])
     monkeypatch.setitem(backend.BACKENDS, "ty", lambda: ["ty", "server"])
-    assert backend.resolve_backend(None) == "off"
-    assert backend.resolve_backend({"backend": "ty"}) == "ty"
-    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
-    assert backend.resolve_backend({"backend": "ty"}) == "off"
+    assert backend.resolve_backend(None) == "ty"
+    monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
+    assert backend.resolve_backend(None) == "ty"
 
 
 @pytest.mark.parametrize(
@@ -316,6 +322,7 @@ def test_off_never_spawns(
     # place, the default starts on a plain install, or a request on an off
     # backend raises.
     argv = fake_argv if installed else None
+    monkeypatch.setitem(backend.BACKENDS, "ty", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "pyrefly", lambda: None)
     monkeypatch.setitem(backend.BACKENDS, "basedpyright", lambda: argv)
     folder = SimpleNamespace(uri=project.as_uri())
@@ -976,6 +983,7 @@ LAUNCHER = textwrap.dedent(
     from lispy.lsp import backend
 
     fake = [sys.executable, sys.argv[1], "--linger"]
+    backend.BACKENDS["ty"] = lambda: None
     backend.BACKENDS["pyrefly"] = lambda: None
     backend.BACKENDS["basedpyright"] = lambda: fake
 
@@ -1611,6 +1619,87 @@ def test_a_save_that_adds_or_drops_a_search_environment_tells_the_backend(
     run_bounded(client.saved((project / "main.lpy").as_uri()))
     assert not nested.exists()
     assert config_events() == {(nested.as_uri(), lsp.FileChangeType.Deleted)}
+
+
+def test_a_ty_search_environment_comes_and_goes_as_a_workspace_folder(
+    project, tmp_path
+):
+    # Defects: ty reads a ty.toml only at a workspace folder's root, so a
+    # save that writes scripts/'s nested ty.toml while the backend runs
+    # leaves scripts/x.lpy under the default list unless scripts/ is
+    # announced as a folder, before the file event that makes ty read it;
+    # or a folder whose config went is never removed, so ty keeps a stale
+    # project there.
+    client = backend.BackendClient(view_root(project, tmp_path), ["unused"], name="ty")
+    sent = []
+    client.state = "running"
+    client.process = SimpleNamespace(returncode=None)
+    client._client = SimpleNamespace(
+        workspace_did_change_watched_files=lambda p: sent.append(("files", p)),
+        workspace_did_change_workspace_folders=lambda p: sent.append(("folders", p)),
+        text_document_did_close=lambda p: sent.append(("close", p)),
+        text_document_did_open=lambda p: sent.append(("open", p)),
+    )
+    view = pathlib.Path(client.view_root.path)
+    nested = view / "scripts" / pv.TY_CONFIG
+    script = project / "scripts" / "x.lpy"
+    # ty keeps a document in the folder it was opened under, so one the
+    # backend holds in scripts/ before that folder came must be reopened.
+    opened_early = (view / "scripts" / "x.py").as_uri()
+    client._docs[script.as_uri()] = [opened_early, 7, "x = 1", None]
+    client._sent_version = 7
+
+    def folder_events():
+        return [
+            (
+                [f.uri for f in params.event.added],
+                [f.uri for f in params.event.removed],
+            )
+            for kind, params in sent
+            if kind == "folders"
+        ]
+
+    # As a start: the view written and its config files read; the only
+    # folder is the view root.
+    run_bounded(client.saved((project / "main.lpy").as_uri()))
+    assert [f.uri for f in client._folders(client._config_texts)] == [view.as_uri()]
+    sent.clear()
+    script.parent.mkdir()
+    script.write_text("(= x 1)\n")
+    run_bounded(client.saved(script.as_uri()))
+    assert nested.is_file()
+    assert folder_events() == [([nested.parent.as_uri()], [])]
+    # The folder comes before the event that tells ty its config changed.
+    told = [
+        kind
+        for kind, params in sent
+        if kind == "folders"
+        or (
+            kind == "files"
+            and any(change.uri == nested.as_uri() for change in params.changes)
+        )
+    ]
+    assert told == ["folders", "files"]
+    reopened = [
+        (kind, params.text_document.uri)
+        for kind, params in sent
+        if kind in ("close", "open")
+    ]
+    assert reopened == [("close", opened_early), ("open", opened_early)]
+    kinds = [kind for kind, _ in sent]
+    assert kinds.index("close") > kinds.index("folders")
+    [reopen] = [params for kind, params in sent if kind == "open"]
+    assert reopen.text_document.text == "x = 1"
+    assert reopen.text_document.version > 7
+    assert [f.uri for f in client._folders(client._config_texts)] == [
+        view.as_uri(),
+        nested.parent.as_uri(),
+    ]
+    sent.clear()
+    script.unlink()
+    run_bounded(client.saved((project / "main.lpy").as_uri()))
+    assert not nested.exists()
+    assert folder_events() == [([], [nested.parent.as_uri()])]
 
 
 def unsaved_script_backends(project, tmp_path):
@@ -3252,77 +3341,6 @@ def test_pyrefly_takes_search_path_from_a_directory_config_only(tmp_path):
         "pyrefly now takes search-path per sub-config: write "
         "ShadowManifest.file-environments as sub-configs in "
         "write-pyrefly-config and drop this test"
-    )
-
-
-def _ty_error_names(tmp_path, root_text, nested_text=None):
-    # The sorted rule names of the errors `ty check` reports on
-    # proj/my scripts/a.py, under a proj/ty.toml [environment] of the
-    # interpreter, no first-party root and root_text, and nested_text as
-    # proj/my scripts/ty.toml (none when None); {lib} in either is out/lib.
-    # a.py imports helper (only out/lib holds it), adds a str to helper.X
-    # (an int: an error only when the import resolved) and assigns a str to
-    # an int (an error unless a config read for a.py turns it off).  The
-    # directory's name holds a space, as ty prints it in each line.
-    proj = tmp_path / "proj"
-    scripts = proj / "my scripts"
-    scripts.mkdir(parents=True)
-    lib = tmp_path / "out" / "lib"
-    lib.mkdir(parents=True)
-    (lib / "helper.py").write_text("X = 1\n")
-    (scripts / "a.py").write_text('import helper\nhelper.X + ""\nY: int = ""\n')
-    (proj / "ty.toml").write_text(
-        f"[environment]\npython = {json.dumps(sys.executable)}\nroot = []\n"
-        + root_text.format(lib=json.dumps(str(lib)))
-    )
-    if nested_text is not None:
-        (scripts / "ty.toml").write_text(nested_text.format(lib=json.dumps(str(lib))))
-    found = subprocess.run(
-        [backend.backend_argv("ty")[0], "check", "--project", str(proj)]
-        + ["--output-format", "concise", "--color", "never"]
-        + [str(scripts / "a.py")],
-        cwd=proj,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    # Each line is path:line:col: error[rule] message; the path may hold a
-    # space, so the rule is read from the suffix after it.
-    return sorted(re.findall(r":\d+:\d+: error\[([\w-]+)\]", found.stdout))
-
-
-@pytest.mark.skipif(
-    backend.backend_argv("ty") is None, reason="ty is not installed (the lsp-ty extra)"
-)
-def test_ty_has_no_per_directory_search_path(tmp_path):
-    # Trip-wire for ty's documented limit (see write-ty-config): it reads no
-    # nested ty.toml (astral-sh/ty#2034, #819), and [[overrides]] takes no
-    # environment, so every module gets the view root's one search list and
-    # ShadowManifest.environments goes unused under ty.
-    # Control: with no search path the import is unresolved, which proves
-    # import-not-found is ty's name for it.
-    assert _ty_error_names(tmp_path / "no search path", "") == [
-        "import-not-found",
-        "invalid-assignment",
-    ]
-    # Control: the same search path in the root config resolves the import,
-    # so the str + int is the error it can now see.
-    assert _ty_error_names(tmp_path / "root paths", "extra-paths = [{lib}]\n") == [
-        "invalid-assignment",
-        "unsupported-operator",
-    ]
-    # A ty.toml in scripts/ beside a.py, with a search path and a rule off,
-    # is not read: the import stays unresolved, the assignment reported.
-    names = _ty_error_names(
-        tmp_path / "nested config",
-        "",
-        "[environment]\nextra-paths = [{lib}]\n"
-        '[rules]\ninvalid-assignment = "ignore"\n',
-    )
-    assert names == ["import-not-found", "invalid-assignment"], (
-        "ty now reads a nested ty.toml: write each search environment's "
-        "search paths there in write-ty-config, narrow no test to the "
-        "backends with search environments for ty, and drop this test"
     )
 
 
