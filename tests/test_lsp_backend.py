@@ -1512,18 +1512,10 @@ def test_real_backend_follows_a_config_a_save_changed(project, tmp_path, name):
     assert after == [lsp.DiagnosticSeverity.Error]
 
 
-# Not ty: the root utils.py, a search path, wins over scripts/utils.py beside
-# the script (TASK-1737, case a).
-@pytest.mark.parametrize("name", list(EXACT_SEARCH_BACKENDS))
-def test_real_backend_searches_a_script_directory_only_for_its_files(
-    project, tmp_path, name
-):
-    # Defects: the backend's search paths are one list for the whole
-    # project, so scripts/ (searched only by `lpy scripts/x.lpy`) answers
-    # a root module's (import helper), which `lpy main.lpy` fails; and the
-    # view root, searched first, answers scripts/x.lpy's (import utils)
-    # with the root utils.py, where `lpy scripts/x.lpy` imports
-    # scripts/utils.py.
+def script_directory_diagnostics(project, tmp_path, name, settled):
+    """The backend's messages for main.lpy and scripts/x.lpy of a project
+    whose root and scripts/ each hold a utils.py, and scripts/ a helper.py,
+    once settled(main_messages, script_messages) or after 30 s."""
     argv = backend.backend_argv(name)
     if argv is None:
         pytest.skip(f"{name} is not installed (its lsp extra)")
@@ -1548,17 +1540,6 @@ def test_real_backend_searches_a_script_directory_only_for_its_files(
         found = client.diagnostics_for(uri, views[uri].text)
         return None if found is None else [d.message for d, _ in found]
 
-    def settled():
-        # Each buffer's positive control: the error the right resolution
-        # gives (scripts/utils has no only_in_root; no helper beside main).
-        main_found, script_found = messages(main), messages(script)
-        return (
-            main_found is not None
-            and any("helper" in m for m in main_found)
-            and script_found is not None
-            and any("only_in_root" in m for m in script_found)
-        )
-
     async def scenario():
         try:
             await client.request(
@@ -1567,7 +1548,7 @@ def test_real_backend_searches_a_script_directory_only_for_its_files(
             for path, text in sources.items():
                 client.push_buffer(path.as_uri(), text, views[path.as_uri()])
             deadline = asyncio.get_running_loop().time() + 30
-            while not settled():
+            while not settled(messages(main), messages(script)):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -1580,8 +1561,44 @@ def test_real_backend_searches_a_script_directory_only_for_its_files(
 
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
-    main_found, script_found = run_bounded(scenario(), timeout=90)
+    return run_bounded(scenario(), timeout=90)
+
+
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+def test_real_backend_never_searches_a_script_directory_for_a_root_module(
+    project, tmp_path, name
+):
+    # Defect: the backend's search paths are one list for the whole
+    # project, so scripts/ (searched only by `lpy scripts/x.lpy`) answers
+    # a root module's (import helper), which `lpy main.lpy` fails.
+    main_found, _ = script_directory_diagnostics(
+        project,
+        tmp_path,
+        name,
+        lambda main, script: main is not None and any("helper" in m for m in main),
+    )
     assert main_found is not None and any("helper" in m for m in main_found)
+
+
+# Not ty: the root utils.py, a search path, wins over scripts/utils.py beside
+# the script (TASK-1737, case a).
+@pytest.mark.parametrize("name", list(EXACT_SEARCH_BACKENDS))
+def test_real_backend_searches_a_script_directory_first_for_its_files(
+    project, tmp_path, name
+):
+    # Defect: the view root, searched first, answers scripts/x.lpy's
+    # (import utils) with the root utils.py, where `lpy scripts/x.lpy`
+    # imports scripts/utils.py.
+    _, script_found = script_directory_diagnostics(
+        project,
+        tmp_path,
+        name,
+        # Positive control: the error the right resolution gives
+        # (scripts/utils has no only_in_root).
+        lambda main, script: (
+            script is not None and any("only_in_root" in m for m in script)
+        ),
+    )
     assert script_found is not None
     assert any("only_in_root" in m for m in script_found)
     assert not any("only_in_scripts" in m for m in script_found)
