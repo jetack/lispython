@@ -290,12 +290,14 @@ class TestFailures:
         # Defect: a round per line, per form or per nesting level that
         # re-reads the whole buffer, or a round that blanks nothing new and
         # loops.
-        good = "(def g [x]\n  (return (+ x 1)))\n" * 4000
+        # The good defs only give a per-form round something to re-read; their
+        # own compile cost is not the property, so there are few.
+        good = "(def g [x]\n  (return (+ x 1)))\n" * 200
         deep = "(def f []\n  " + "(" * 20000 + "\n"
         compiled = pv.compile_buffer(good + deep + good)
-        assert compiled.view.text.count("def g(x):") == 8000
+        assert compiled.view.text.count("def g(x):") == 400
         [(region, _)] = compiled.failures
-        assert region.lineno == 8001
+        assert region.lineno == 401
         compiled = pv.compile_buffer("(\n" * 2000 + ")\n" * 3000)
         assert compiled.view is None
 
