@@ -774,7 +774,8 @@
    PARSE-STAGE is the reader; COMPILE-STAGE the unit's start (the prelude's
    seeding) or the module tracking around the forms, never one form's
    compile; VIEW-STAGE is the unparse or the re-parse of the generated
-   module, which no diagnostic names.  failures, in source order, are the
+   module, which no diagnostic names.  failures, in source order and each
+   once (_reported-failures), are the
    (form, exception) of each statement that failed to compile, at any
    depth, and of each top-level form that failed to expand: the view holds
    everything else (compile-buffer), and diagnostics report each.  epoch is the macro environment it compiled
@@ -784,7 +785,37 @@
     (= self.view view)
     (= self.stage stage)
     (= self.error error)
-    (= self.failures (list failures))))
+    (= self.failures (_reported-failures failures))))
+
+(def _reported-failures [failures]
+  "failures, (form, exception) pairs in the order they were met, in source
+   order of their forms (one with no position last, in its place among
+   those), each form's failure once.  The order met is the compiler's, which
+   is not the source's (a try's handlers compile before its body).  A macro
+   that splices one operand into two statements (`(do ~x ~x)`) fails it
+   twice at one span with one message, a duplicate the user could not tell
+   apart, so a failure is kept once per span and message; identity would not
+   do, since expansion copies the operand, and a different message at the
+   same span is a different error and stays."
+  (= seen (set))
+  (= kept [])
+  (for [form error] in failures
+    (= span (_form-span form))
+    (= key (, span (type error) (str error)))
+    (if (or (is span None) (not-in key seen))
+        (do (.add seen key)
+            (.append kept (, form error)))))
+  ;; sorted is stable, so the positionless keep their order.
+  (return (sorted kept :key (fn [failure]
+                              (ife (is (_form-span (sub failure 0)) None)
+                                   (, 1)
+                                   (, 0 (sub (_form-span (sub failure 0)) [: None 2])))))))
+
+(def _form-span [form]
+  "form's (lineno, col, end lineno, end col), or None when it has none."
+  (if (or (is form None) (not (getattr form "lineno" None)))
+      (return None))
+  (return (, form.lineno form.col-offset form.end-lineno form.end-col-offset)))
 
 ;; Every name the LSP writes into a view starts with GENERATED-PREFIX
 ;; (CURSOR-SENTINEL, ANY-ALIAS, ANY-VALUE), so none is a name the user
@@ -973,6 +1004,31 @@
         (return found)))
   (return []))
 
+;; What a failed statement that binds no name stands as in a body, keyed by
+;; its head: a function's return type and whether it is a generator are read
+;; off its return and yield statements, so a failed one standing as `...`
+;; would make a backend infer a function returning None (a false None
+;; operand at (+ (f) 1), a false "None is not iterable" over a generator).
+;; Each keeps its kind with an Any value instead.
+(= _VALUE-FILLERS {"return" (fn [value] (ast.Return :value value))
+                   "yield" (fn [value] (ast.Expr :value (ast.Yield :value value)))
+                   "yield-from" (fn [value] (ast.Expr :value (ast.YieldFrom :value value)))})
+
+(def _body-filler [form table]
+  "The positionless statement standing in a body for form, a failed
+   statement for which form-placeholders has none, and whether it reads
+   ANY-VALUE: a return or yield of ANY-VALUE for a (return ...), (yield ...)
+   or (yield-from ...) (_VALUE-FILLERS), else `...`."
+  (= head (ife (and (isinstance form Paren) (> (len form) 0)
+                    (not (_macro-head-p form table)))
+               (atom-text (sub form 0))
+               None))
+  (if (in head _VALUE-FILLERS)
+      (return (, (_positionless ((sub _VALUE-FILLERS head)
+                                 (ast.Name :id ANY-VALUE :ctx (ast.Load))))
+                 True)))
+  (return (, (_positionless (ast.Expr :value (ast.Constant :value Ellipsis))) False)))
+
 (def _with-any-import [body]
   "body with `from typing import Any as ANY-ALIAS` and `ANY-VALUE:
    ANY-ALIAS = ...`, positionless, after its docstring and __future__
@@ -1044,30 +1100,40 @@
         (raise error))
     (.append failures (, sexp error))
     ;; The table as it stands when the statement compiled.
-    (= placeholders (form-placeholders sexp (.get scope "__macro_namespace")))
+    (= table (.get scope "__macro_namespace"))
+    (= placeholders (form-placeholders sexp table))
     (if placeholders
         (do (= placeheld True)
             (return placeholders)))
-    ;; A body Python cannot leave empty keeps a positionless `...`; the
+    ;; A body Python cannot leave empty keeps a filler (_body-filler); the
     ;; module's own top level drops it, so its text is that of the forms
     ;; that compiled.
-    (= filler (_positionless (ast.Expr :value (ast.Constant :value Ellipsis))))
+    (= [filler reads-any] (_body-filler sexp table))
+    (if reads-any
+        (= placeheld True))
     (= (sub fillers (id filler)) filler)
     (return [filler]))
   (try
     (with [(fresh-modules search-dirs) as entered]
       (= macro-epoch entered)
+      ;; How many failures the forms before this one recorded.
+      (= recorded 0)
       (for [form statements error] in (compile-unit-forms forms scope :recover recover)
         (if (is error None)
             (.extend body [statement for statement in statements
                            if (not-in (id statement) fillers)])
-            (do (.append failures (, form error))
+            ;; A form failing as a whole leaves the view with every stand-in
+            ;; recover made in it, so it is reported alone, and failures
+            ;; never nest (_cursor-failure).
+            (do (del (sub failures [: recorded None]))
+                (.append failures (, form error))
                 ;; The table as it stands after the form, before the next.
                 (= placeholders (form-placeholders
                                   form (.get scope "__macro_namespace")))
                 (if placeholders
                     (= placeheld True))
-                (.extend body placeholders)))))
+                (.extend body placeholders)))
+        (= recorded (len failures))))
     (except [Exception as e]
       (return (CompiledBuffer None :stage COMPILE-STAGE :error e :epoch macro-epoch
                               :failures failures))))

@@ -293,6 +293,15 @@ class TestFailures:
         assert assigned.targets[0].id == "x"
         assert isinstance(g.body[-1], pv.ast.Return)
 
+    def test_a_form_failing_as_a_whole_is_reported_alone(self):
+        # Defect: a () recovered inside a macro call's operand stays a
+        # failure once the call's own expansion fails as a whole, nested in
+        # it, so the cursor's failure there is the outer one and the () is
+        # reported for code that left the view with the form.
+        src = "(defmacro bad [x] (return `(do ~x (while))))\n(bad (def f []\n  ()))"
+        compiled = pv.compile_buffer(src)
+        assert [form.lineno for form, _ in compiled.failures] == [2]
+
     def test_a_defmacro_body_never_recovers(self):
         # Defect: the LSP's recovery reaches the compile of a defmacro body,
         # which then succeeds past the error and defines a macro that every

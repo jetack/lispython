@@ -203,6 +203,29 @@ def test_each_failed_statement_of_one_def_has_its_own_diagnostic():
     assert found == [(1, 2), (3, 9)]
 
 
+def test_failed_statements_are_reported_in_source_order():
+    # Defect: failures are listed in the order the compiler met them, which
+    # builds a try's handlers before its body, so the except body's () came
+    # before the try body's.
+    source = "(try\n  ()\n  (except [E]\n    ()))\n(= y ())"
+    found = [
+        (d.range.start.line, d.range.start.character)
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [(1, 2), (3, 4), (4, 5)]
+
+
+def test_an_operand_a_macro_splices_twice_fails_once():
+    # Defect: (do ~x ~x) compiles the one () the user wrote twice, which
+    # published two identical warnings on it.
+    source = "(defmacro twice [x] (return `(do ~x ~x)))\n(twice ())"
+    found = [
+        (d.range.start.line, d.range.start.character)
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [(1, 7)]
+
+
 def assert_placed_in_required_module(diagnostic, module, line, start, end):
     rng = diagnostic.range
     assert (rng.start.line, rng.start.character) == (0, 0)

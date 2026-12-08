@@ -2376,6 +2376,31 @@ def test_a_failed_statement_keeps_its_defs_backend_diagnostics(
     assert found == [(2, "undefined-name")]
 
 
+def test_a_failed_return_or_yield_keeps_what_its_function_returns(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defects: a failed (return ...) standing as `...` makes the function
+    # return None, so a later (+ (f) 1) is a false None operand; a failed
+    # (yield ...) standing as `...` makes a generator a function returning
+    # None, so iterating it is a false "None is not iterable".
+    source = (
+        "(def f []\n"
+        "  (return ()))\n"
+        "(def g []\n"
+        "  (yield ()))\n"
+        "(def h []\n"
+        "  (yield-from ()))\n"
+        "(print (+ (f) 1) undefined-name)\n"
+        "(for x in (g) (print x))\n"
+        "(for x in (h) (print x))\n"
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert [line for line, _ in own] == [1, 3, 5]
+    assert found == [(6, "undefined-name")]
+
+
 @pytest.mark.parametrize(
     "source",
     [
