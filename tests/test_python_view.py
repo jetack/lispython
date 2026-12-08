@@ -3184,9 +3184,9 @@ class TestShadows:
         # another table (environment, src, overrides) is copied, so ty reads
         # the project's directories instead of the view's; a severity ty
         # refuses is copied, so ty drops the whole file with the search
-        # paths; ty.toml does not win over [tool.ty]; the view root is a
-        # first-party root (ty then searches it beside extra-paths); or a
-        # path TOML must escape breaks the file.
+        # paths; ty.toml does not win over [tool.ty]; the search paths are
+        # not ty's roots in the view's order; or a path TOML must escape
+        # breaks the file.
         project, root = tmp_path / 'p "q" \\ é', tmp_path / "view"
         project.mkdir()
         (project / "ty.toml").write_text(
@@ -3236,21 +3236,19 @@ class TestShadows:
         assert config["rules"] == {"all": "ignore"}
         assert config["environment"]["root"] == [str(root), str(project)]
 
-    def test_ty_searches_the_view_as_roots_and_only_site_packages_as_extra(
-        self, tmp_path
-    ):
+    def test_ty_searches_every_path_as_a_root_site_packages_last(self, tmp_path):
         # Defects: the view root is no ty root (root = []), so ty's own
         # lookup in a script's directory, which applies only to a file under
         # a root and under no extra-path, is off and a script's sibling
-        # import is unresolved; or a real project directory is an
-        # extra-path, which ty searches before every root, so a stale real
-        # .py beats its view shadow.
+        # import is unresolved; or a path is an extra-path, which ty
+        # searches before every root, so a real .py beats its view shadow or
+        # a site-packages module the project's own.
         project, root = tmp_path / "project", tmp_path / "view"
         site = project / ".venv" / "lib" / "python3.99" / "site-packages"
         site.mkdir(parents=True)
         environment = self.ty_config(project, root)["environment"]
-        assert environment["root"] == [str(root), str(project)]
-        assert environment["extra-paths"] == [str(site)]
+        assert environment["root"] == [str(root), str(project), str(site)]
+        assert environment["extra-paths"] == []
 
     def test_a_refused_pyrefly_config_keeps_the_views_own_settings(
         self, tmp_path, caplog

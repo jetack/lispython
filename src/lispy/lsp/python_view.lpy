@@ -3387,7 +3387,8 @@
    namespace packages, its extension modules and, whole, a package of it
    that holds a nested import root (_mirror-py-files links every other
    module of an import root into the view); then the project's .venv
-   site-packages.  The one search-path list of every backend's config.  A
+   site-packages.  The one search-path list of every backend's config
+   (pyright's extraPaths, pyrefly's search-path, ty's root).  A
    search dir that is no shared root (a script directory: scripts/ at the
    top level, or src/pkg/my-res, which no import can name) is so searched
    only by the modules that search it, as `lpy` puts it on sys.path only
@@ -3407,15 +3408,11 @@
         (= view-dir (_outside-view project-root root directory)))
     (if (is-not view-dir None)
         (.append views view-dir)))
-  (= paths (+ views kept (_project-site-packages project-root)))
+  (= paths (+ views
+              kept
+              (sorted (glob.glob (osp.join project-root ".venv" "lib" "python*"
+                                           "site-packages")))))
   (return (list (dict.fromkeys paths))))
-
-(def _project-site-packages [project-root]
-  "The site-packages directories of project-root's .venv, sorted: the last
-   entries of every search list (_search-paths), which ty's config keeps
-   apart from the rest (write-ty-config)."
-  (return (sorted (glob.glob (osp.join (osp.abspath project-root) ".venv" "lib"
-                                       "python*" "site-packages")))))
 
 (def search-environments [project-root root environments :files None]
   "The search environments of view root root besides its default list:
@@ -3858,16 +3855,17 @@
                       :file-environments None :check-types True]
   "Write view-root's ty.toml when it changed: the environment of the view
    root's interpreter (ViewRoot.python, else this process's) as python;
-   the default search paths (_search-paths) as root, in their order (the
-   view counterparts first, then the real directories), except the
-   project's .venv site-packages (_project-site-packages), which are
-   extra-paths; and the project's rule severities (_project-ty-rules);
-   check-types false writes only all = \"ignore\".  The paths are roots
-   because ty's own per-directory lookup, which resolves a script's import
-   from the script's directory and then each directory above it once the
-   normal search failed, applies only to a file under a root and under no
-   extra-path; and ty searches extra-paths before root, so a real
-   directory there would let a stale real .py beat its view shadow.
+   every default search path (_search-paths) as root, in its order (the
+   view counterparts, then the real directories, then the project's .venv
+   site-packages), with no extra-paths; and the project's rule severities
+   (_project-ty-rules); check-types false writes only all = \"ignore\".
+   The paths are roots because ty's own per-directory lookup, which
+   resolves a script's import from the script's directory and then each
+   directory above it once the normal search failed, applies only to a
+   file under a root and under no extra-path; and none is an extra-path
+   because ty searches extra-paths before every root, so a real directory
+   there would beat its view shadow and a site-packages module (a wheel's
+   top-level utils) the project's own, which `python` searches first.
    environments and file-environments are unused: ty has no per-directory
    or per-file search list ([[overrides]] takes only rules, a nested
    ty.toml of a plain directory is not read), so a script searches the
@@ -3883,12 +3881,10 @@
   (_refuse-overlap project-root view-root)
   (= project-root (osp.abspath project-root))
   (= root (osp.abspath (os.fspath view-root)))
-  (= site-packages (_project-site-packages project-root))
   (= environment {"python" (getattr view-root "python" sys.executable)
-                  "root" [path for path in (_search-paths project-root root
-                                                          (default-search-dirs project-root))
-                          if (not-in path site-packages)]
-                  "extra-paths" site-packages})
+                  "root" (_search-paths project-root root
+                                        (default-search-dirs project-root))
+                  "extra-paths" []})
   ;; Every server of the project shares the view root: two run with
   ;; different pythonDiagnostics, the last to write decides its checking.
   (= rules (ife check-types (_project-ty-rules project-root) {"all" "ignore"}))

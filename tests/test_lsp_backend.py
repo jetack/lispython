@@ -3459,6 +3459,56 @@ def test_real_backend_resolves_a_file_link_scripts_own_import(tmp_path, name):
     assert not any("helper" in m and "nowhere" not in m for m in found), found
 
 
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, name):
+    # Defect: the project .venv's site-packages is searched before the
+    # project (ty searches extra-paths before every root), so a wheel's
+    # top-level utils.py answers main.lpy's (import utils), where `python
+    # main.py` imports the project's utils.py from sys.path[0].
+    argv = backend.backend_argv(name)
+    if argv is None:
+        pytest.skip(f"{name} is not installed (its lsp extra)")
+    proj = tmp_path / "proj"
+    site = proj / ".venv" / "lib" / "python3.99" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "utils.py").write_text("only_in_site = 1\n")
+    (proj / "utils.py").write_text("only_in_project = 1\n")
+    source = "(import utils)\n(print utils.only-in-project utils.nowhere)\n"
+    (proj / "main.lpy").write_text(source)
+    client = backend.BackendClient(view_root(proj, tmp_path), argv, name=name)
+    uri = (proj / "main.lpy").as_uri()
+    view = pv.compile_view(source)
+
+    def messages():
+        found = client.diagnostics_for(uri, view.text)
+        return None if found is None else [d.message for d, _ in found]
+
+    async def scenario():
+        try:
+            await client.request(
+                lsp.TEXT_DOCUMENT_HOVER, hover_params(client.backend_uri(uri))
+            )
+            client.push_buffer(uri, source, view)
+            deadline = asyncio.get_running_loop().time() + 30
+            # The positive control: utils resolved, so its missing attribute.
+            while not any("nowhere" in m for m in messages() or []):
+                heard.clear()
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(heard.wait(), left)
+            return messages()
+        finally:
+            await client.shutdown()
+
+    heard = asyncio.Event()
+    client.on_diagnostics = lambda lpy_uri: heard.set()
+    found = run_bounded(scenario(), timeout=90)
+    assert found is not None and any("nowhere" in m for m in found), found
+    assert not any("only_in_project" in m for m in found), found
+
+
 def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):
     # Defect: each open whose environment is new schedules a sweep of its
     # own, so two opens in one new directory (or a folders change, which
