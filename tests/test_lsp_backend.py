@@ -1440,6 +1440,11 @@ SEVERITY_CONFIGS = {
         ),
         "reportUndefinedVariable",
     ),
+    "ty": (
+        "ty.toml",
+        lambda severity: f'[rules]\nunresolved-reference = "{severity}"\n',
+        "unresolved-reference",
+    ),
 }
 
 
