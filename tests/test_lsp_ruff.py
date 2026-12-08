@@ -241,6 +241,55 @@ def test_a_failed_form_reports_no_use_findings(tmp_path, monkeypatch, source):
     assert [d.code for d in found] == ["B006"]
 
 
+def unused_imports(tmp_path, monkeypatch, source):
+    """The names ruff's published F401 findings on source mark."""
+    lines = source.split("\n")
+    found = ruff_published(tmp_path, monkeypatch, {}, source)
+    return sorted(
+        lines[d.range.start.line][d.range.start.character : d.range.end.character]
+        for d in found
+        if d.code == "F401"
+    )
+
+
+@pytest.mark.parametrize(
+    "source, unused",
+    [
+        # A failure that holds no name (an auto-paired `()`).
+        ("(import os)\n()\n", ["os"]),
+        ("(import os)\n(def f []\n  ()\n  (return 1))\n", ["os"]),
+        # An import used only in a failed statement (a keyword argument with
+        # no value) and one used nowhere.
+        ("(import os)\n(import sys)\n(print os.sep :k)\n", ["sys"]),
+        # The failed statement spells the import's name another way.
+        ("(import my_mod)\n(import sys)\n(print my-mod.x :k)\n", ["sys"]),
+    ],
+    ids=["empty-form", "empty-form-in-def", "used-in-failure", "hyphen-spelling"],
+)
+def test_a_failure_hides_only_the_use_findings_it_may_use(
+    tmp_path, monkeypatch, source, unused
+):
+    # Defects: any failure anywhere hides every F401/F811 in the file, so a
+    # `()` being typed hides an unused import; or the import a failed
+    # statement uses reads as unused; or `my-mod` there is not taken for the
+    # `my_mod` it binds.
+    assert unused_imports(tmp_path, monkeypatch, source) == unused
+
+
+def test_a_failed_macro_call_hides_every_use_finding(tmp_path, monkeypatch):
+    # Defect: a macro call whose expansion failed holds no `os`, so the
+    # unused-import finding stays, though the expansion may well use it.
+    source = '(defmacro sep [] (raise (ValueError "no")))\n(import os)\n(print (sep))\n'
+    assert unused_imports(tmp_path, monkeypatch, source) == []
+
+
+def test_a_form_a_parse_error_broke_hides_every_use_finding(tmp_path, monkeypatch):
+    # Defect: the blanked text of a broken form holds no `os`, so the
+    # unused-import finding stays, though the form uses it.
+    source = "(import os)\n(def f []\n  (print (os.getcwd)\n(= y 1)\n"
+    assert unused_imports(tmp_path, monkeypatch, source) == []
+
+
 def test_a_ruff_config_edit_republishes_the_open_documents(tmp_path, monkeypatch):
     # Defects: the ruff config files are not watched (or only for create
     # and delete), so an edit of one leaves every open document's findings

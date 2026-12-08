@@ -153,6 +153,26 @@ def test_diagnostics_still_report_the_error(buffer):
     assert diagnostic.range.start.line == 2
 
 
+def test_a_parse_error_read_past_is_an_error_beside_the_compile_warnings():
+    # Defects: a parse error the view was read past is published as a
+    # compile warning, off its own position, or alone, hiding the compile
+    # refusal in a form after it.
+    source = "(def f []\n  (print (\n  (return 1))\n(= b ())\n"
+    found = [
+        (
+            d.severity,
+            d.message.split(":")[0],
+            d.range.start.line,
+            d.range.start.character,
+        )
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [
+        (lsp.DiagnosticSeverity.Error, "Parse error", 1, 2),
+        (lsp.DiagnosticSeverity.Warning, "Compile warning", 3, 5),
+    ]
+
+
 @pytest.mark.parametrize(
     ("source", "line", "underlined"),
     [
@@ -174,6 +194,22 @@ def test_lispython_diagnostics_underline_the_form_head(source, line, underlined)
     assert not re.search(r"(\(|, )line \d+\)$", diagnostic.message)
 
 
+def test_a_failed_macro_call_in_a_checked_slot_is_reported_at_the_call():
+    # Defect: the statement the failed call took out is reported at its own
+    # head, or with the shape error the call's stand-in met there.
+    source = (
+        '(defmacro bad [] (raise (ValueError "boom")))\n'
+        "(def k [grid] (match grid (case (bad) (len grid))))\n"
+    )
+    [diagnostic] = server.compute_diagnostics(source, URI)
+    start, end = diagnostic.range.start, diagnostic.range.end
+    assert diagnostic.message == "Compile warning: boom"
+    assert (start.line, source.split("\n")[1][start.character : end.character]) == (
+        1,
+        "(bad",
+    )
+
+
 def test_each_failed_form_has_its_own_diagnostic():
     # Defect: the compile stops at the first failed form, so a later one
     # is reported only once the first is fixed, or a later form's failure
@@ -190,6 +226,40 @@ def test_each_failed_form_has_its_own_diagnostic():
     ]
     warning = server.lsp.DiagnosticSeverity.Warning
     assert found == [(0, "(while", warning), (3, "(def", warning)]
+
+
+def test_each_failed_statement_of_one_def_has_its_own_diagnostic():
+    # Defect: the first refusal fails the whole top-level def, so a second
+    # one in it is reported only once the first is mended.
+    source = "(def f []\n  ()\n  (= y 1)\n  (print ()))"
+    found = [
+        (d.range.start.line, d.range.start.character)
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [(1, 2), (3, 9)]
+
+
+def test_failed_statements_are_reported_in_source_order():
+    # Defect: failures are listed in the order the compiler met them, which
+    # builds a try's handlers before its body, so the except body's () came
+    # before the try body's.
+    source = "(try\n  ()\n  (except [E]\n    ()))\n(= y ())"
+    found = [
+        (d.range.start.line, d.range.start.character)
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [(1, 2), (3, 4), (4, 5)]
+
+
+def test_an_operand_a_macro_splices_twice_fails_once():
+    # Defect: (do ~x ~x) compiles the one () the user wrote twice, which
+    # published two identical warnings on it.
+    source = "(defmacro twice [x] (return `(do ~x ~x)))\n(twice ())"
+    found = [
+        (d.range.start.line, d.range.start.character)
+        for d in server.compute_diagnostics(source, URI)
+    ]
+    assert found == [(1, 7)]
 
 
 def assert_placed_in_required_module(diagnostic, module, line, start, end):

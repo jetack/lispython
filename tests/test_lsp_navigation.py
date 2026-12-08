@@ -188,9 +188,10 @@ def test_backend_off_gives_the_local_answers(navigate, off_backends):
 def test_a_buffer_that_does_not_compile_gives_the_local_answers(
     navigate, backend_requests
 ):
-    # A refused form before the cursor in the form holding it: there is no
-    # Python view, so no request, and the local answers stand.
-    marked = OTHER + "(do (def)\n  (other-f|n 2))"
+    # A refused form (a with's target) before the cursor in the statement
+    # holding it: there is no Python view, so no request, and the local
+    # answers stand.
+    marked = OTHER + "(with [x as (def)]\n  (other-f|n 2))"
     assert spans(navigate(server.definition, marked)) == [("main.lpy", 0, 13, 0, 21)]
     assert spans(navigate(server.references, marked)) == [
         ("main.lpy", 0, 13, 0, 21),
@@ -231,12 +232,11 @@ def test_a_macro_never_reaches_the_backend(navigate, backend_requests, handler, 
 
 @once
 def test_references_never_come_from_a_view_of_the_prefix(navigate, backend_requests):
-    # The buffer ends mid-form, so only the text before the cursor compiles.
+    # The refused (sub ...) holds the cursor, so only the text before the
+    # cursor compiles for it.
     # Defect: the backend's references over that prefix (lines 0 and 1)
     # replace the local answer, and the use on line 2 is lost.
-    found = navigate(
-        server.references, "(= my-x 1)\n(print my-|x)\n(print my-x)\n(print (+ 1"
-    )
+    found = navigate(server.references, "(= my-x 1)\n(print (sub my-|x))\n(print my-x)")
     assert [span[1] for span in spans(found)] == [0, 1, 2]
     assert backend_requests.sent == []
 

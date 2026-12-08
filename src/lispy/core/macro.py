@@ -8,7 +8,7 @@ from lispy.core.compiler.literal import (
     constant_compile,
     string_node_value,
 )
-from lispy.core.compiler.utils import compile_nesting_errors
+from lispy.core.compiler.utils import COMPILE_RECOVERY, compile_nesting_errors
 from lispy.core.errors import MACRO_CALL_POSITION, LispyCompileError
 from lispy.core.macro_table import MacroTable, find_entry, find_macro
 from lispy.core.meta_functions import defmacro_transform, require_transform
@@ -124,6 +124,35 @@ def macroexpand_1(sexp, scope):
     return macroexpand_1_and_check(sexp, scope)[0]
 
 
+def _expanded_call(sexp, macro, operands):
+    """The expansion of sexp, a call of macro with operands, as nodes."""
+    # Text the macro parses is not this module's source: parse() gives its
+    # nodes and errors no position, and its warnings take the call's line
+    # (MACRO_CALL_POSITION). A positionless call is one a macro function
+    # expands from text it parsed, so its warnings keep the outer call's
+    # line, never line 0.
+    outer_call = MACRO_CALL_POSITION.get()
+    in_macro = MACRO_CALL_POSITION.set(
+        outer_call if outer_call is not None and not sexp.lineno else sexp.position_info
+    )
+    try:
+        expansion = macro(*[_unwrap_literal(o) for o in operands])
+    except LispyCompileError as error:
+        # A macro cannot see its own call form (literal operands arrive
+        # unwrapped), so an error it raises with no position is placed at
+        # the call.
+        if error.lineno is not None:
+            raise
+        raise LispyCompileError(error.msg, sexp) from None
+    finally:
+        MACRO_CALL_POSITION.reset(in_macro)
+    # Python data anywhere in the expansion becomes nodes, and template-built
+    # nodes take the call's position, so tracebacks and compile errors point
+    # at the macro call, not line 0. The expansion is expanded by the next
+    # pass, not this one.
+    return macro_expansion_nodes(expansion, sexp)
+
+
 def _expand_1(sexp, scope, in_quasi, include_meta, expanded):
     """One node's step of macroexpand_1_and_check, as a generator.
 
@@ -165,34 +194,23 @@ def _expand_1(sexp, scope, in_quasi, include_meta, expanded):
             is_call
             and (macro := find_macro(scope.get("__macro_namespace"), name)) is not None
         ):
-            # Text the macro parses is not this module's source: parse()
-            # gives its nodes and errors no position, and its warnings take
-            # the call's line (MACRO_CALL_POSITION). A positionless call is
-            # one a macro function expands from text it parsed, so its
-            # warnings keep the outer call's line, never line 0.
-            outer_call = MACRO_CALL_POSITION.get()
-            in_macro = MACRO_CALL_POSITION.set(
-                outer_call
-                if outer_call is not None and not sexp.lineno
-                else sexp.position_info
-            )
+            # Under a compile recovery (the LSP's), a call whose expansion
+            # raises stands as a FailedMacroCall carrying the error, so only
+            # the call leaves the view. The macro itself runs with no
+            # recovery, so an expansion it runs (macroexpand) never returns
+            # a stand-in to it. A meta form above fails its whole form, as it
+            # changes the macro table.
+            recovering = COMPILE_RECOVERY.get() is not None
+            token = COMPILE_RECOVERY.set(None)
             try:
-                expansion = macro(*[_unwrap_literal(o) for o in operands])
-            except LispyCompileError as error:
-                # A macro cannot see its own call form (literal operands
-                # arrive unwrapped), so an error it raises with no position
-                # is placed at the call.
-                if error.lineno is not None:
+                sexp = _expanded_call(sexp, macro, operands)
+                expanded[0] = True
+            except Exception as error:
+                if not recovering:
                     raise
-                raise LispyCompileError(error.msg, sexp) from None
+                sexp = FailedMacroCall(sexp, error)
             finally:
-                MACRO_CALL_POSITION.reset(in_macro)
-            # Python data anywhere in the expansion becomes nodes, and
-            # template-built nodes take the call's position, so tracebacks and
-            # compile errors point at the macro call, not line 0. The
-            # expansion is expanded by the next pass, not this one.
-            sexp = macro_expansion_nodes(expansion, sexp)
-            expanded[0] = True
+                COMPILE_RECOVERY.reset(token)
         else:
             expanded_list = []
             for x in sexp.list:
@@ -246,17 +264,24 @@ def active_macro_kind(scope):
     return kind
 
 
-def macroexpand_then_compile(sexp_list, scope, include_meta=True, check_bindings=True):
+def macroexpand_then_compile(
+    sexp_list, scope, include_meta=True, check_bindings=True, recover=None
+):
     """Expand and compile each form in turn. With check_bindings, binding a
     name that is a macro in scope at that point is a compile error
     (check_binding); require turns it off for the import it generates and
-    runs at compile time."""
+    runs at compile time. recover is the compile's COMPILE_RECOVERY
+    (compiler/utils.py), set here on every compile, so a compile a
+    recovering one runs (a require's import through compile_unit, a
+    defmacro body) never recovers."""
     token = ACTIVE_MACROS.set(active_macro_kind(scope) if check_bindings else None)
+    recovery = COMPILE_RECOVERY.set(recover)
     try:
         return stmt_list_compile(
             sexp_list_expand(sexp_list, scope, include_meta=include_meta)
         )
     finally:
+        COMPILE_RECOVERY.reset(recovery)
         ACTIVE_MACROS.reset(token)
 
 
@@ -433,7 +458,9 @@ def compile_unit(forms, scope, *, start=UnitStart.MODULE, include_meta=True):
     return macroexpand_then_compile(forms, scope, include_meta=include_meta)
 
 
-def compile_unit_forms(forms, scope, *, start=UnitStart.MODULE, include_meta=True):
+def compile_unit_forms(
+    forms, scope, *, start=UnitStart.MODULE, include_meta=True, recover=None
+):
     """compile_unit, one top-level form at a time, going on past a form that
     fails: yields ``(form, statements, None)`` or ``(form, None, error)``
     for each of forms in order, error the exception its expansion or
@@ -441,20 +468,37 @@ def compile_unit_forms(forms, scope, *, start=UnitStart.MODULE, include_meta=Tru
     buffer while one form is being typed; every other entry point stops at
     the first error (compile_unit).
 
+    recover, when given, is each form's COMPILE_RECOVERY
+    (compiler/utils.py): a loaded expression refused at any depth, else the
+    statement whose compile fails, is handed to it and the form goes on
+    compiling, so a refusal costs only its innermost expression or
+    statement; only an error it declines fails the form. A macro call whose
+    expansion raises stands as a FailedMacroCall (_expand_1), which raises
+    that error where it compiles, so it costs only the call's value or
+    statement; a defmacro or require that fails still fails its form, since
+    it changes the macro table.
+
     The unit starts exactly as compile_unit's does (_begin_unit, over the
     whole list), and each form compiles in scope as it would in the whole
     list, since a list compiles form by form with no state carried between
     top-level forms (stmt_list_steps); a failed form leaves whatever its
     expansion had done to scope by then (a defmacro or require run before
-    the error). A generator, so between two forms the caller reads scope
-    (its macro table) as it stands when the next form compiles.
+    the error). The unit starts at the call and the forms compile as the
+    returned generator is read, so before the first form and between two
+    the caller reads scope (its macro table) as it stands when the next
+    form compiles.
     """
     forms = list(forms)
     _begin_unit(scope, forms, start)
+    return _forms_compiled(forms, scope, include_meta, recover)
+
+
+def _forms_compiled(forms, scope, include_meta, recover):
+    """compile_unit_forms' generator, over a unit already started."""
     for form in forms:
         try:
             statements = macroexpand_then_compile(
-                [form], scope, include_meta=include_meta
+                [form], scope, include_meta=include_meta, recover=recover
             )
         except Exception as error:
             yield form, None, error

@@ -11,8 +11,14 @@
 (import re)
 (import subprocess)
 
+(from lispy.core.compiler.literal [name-spellings python-name-p])
+(from lispy.core.nodes [Expression FailedMacroCall GluedHead MetaIndicator Paren Wrapper
+                         atom-text])
+(from lispy.core.parser [split-lines])
 (from lispy.lsp.backend [scripts-binary])
-(from lispy.lsp.python-view [comment-directives directive-covers-p lpy-diagnostic-range])
+(from lispy.lsp.python-view [BlankedRegion comment-directives directive-covers-p
+                             lpy-diagnostic-range
+                             name-key py-name wrapper-forms])
 
 (= logger (logging.getLogger __name__))
 
@@ -24,11 +30,77 @@
 ;; F841 and B007 every backend already reports.
 (= RULES (, "F401" "F811" "B006"))
 
-;; The rules that judge a name by its uses.  A failed top-level form is left
-;; out of the view, so a name used only there would look unused (F401) or
-;; redefined while unused (F811): while a form fails they are not reported.
+;; The rules that judge a name by its uses.  A failed value, statement or
+;; form is left out of the view (CompiledBuffer failures), so a name used
+;; only there would look unused (F401) or redefined while unused (F811):
+;; such a finding is dropped when its name may be used there (failed-names).
 ;; B006 reads one def alone and stays.
 (= USE-RULES (frozenset ["F401" "F811"]))
+
+(class _EveryName []
+  "The failed-names of failures that may use any name: it holds every name."
+  (def __contains__ [self name]
+    (return True)))
+
+(= EVERY-NAME (_EveryName))
+
+(def _macro-call-p [form macros]
+  "Whether form holds a ( form, at any depth, whose head is a macro of
+   macros (a PythonView's macros, name-key -> spelling), or a
+   FailedMacroCall, the call of a macro whose expansion raised."
+  (= pending [form])
+  (= seen (set))
+  (while pending
+    (= node (.pop pending))
+    (if (in (id node) seen)
+        (continue))
+    (.add seen (id node))
+    (cond (isinstance node FailedMacroCall)
+          (return True)
+          (isinstance node Expression)
+          (do (if (and (isinstance node Paren) (> (len node) 0))
+                  (do (= head (atom-text (sub node 0)))
+                      (if (and (isinstance head str) (in (name-key head) macros))
+                          (return True))))
+              (.extend pending node.list))
+          (isinstance node (, Wrapper MetaIndicator))
+          (.extend pending (wrapper-forms node))
+          (isinstance node GluedHead)
+          (.extend pending [node.params node.head])))
+  (return False))
+
+;; Names are compared as the Python names they bind (name-spellings' keys,
+;; py-name), never by name-key: ruff judges the Python binding, and ok? and
+;; ok_p bind one name that name-key keeps apart.  A failed form holding a
+;; macro call stands for its expansion, which may use a name none of its
+;; operands spell (a macro that raised left the call as written), and a
+;; failure with no form, or a parse error's blanked text (BlankedRegion),
+;; names nothing to read: each may use any name, so
+;; the use rules drop file-wide then (EVERY-NAME).  A macro is a call only
+;; at a ( head (_macro-call-p), so a plain name a macro shares is no call.
+(def failed-names [failures view]
+  "The Python names the failed nodes of failures (CompiledBuffer failures)
+   may use, compiled into view: every name a symbol in them spells, each
+   part of a dotted one (os.path uses os); EVERY-NAME when one of them is
+   missing, is a parse error's BlankedRegion or holds a call of one of
+   view's macros."
+  (= forms [form for [form _] in failures])
+  (for form in forms
+    (if (or (is form None) (isinstance form BlankedRegion)
+            (_macro-call-p form view.macros))
+        (return EVERY-NAME)))
+  (return (frozenset (name-spellings forms))))
+
+(def _finding-name [source span]
+  "The Python name a finding at the .lpy span of source reports (the first
+   part of a dotted import: import os.path binds os), or None when the span
+   holds no name."
+  (= [[line start] [end-line end]] span)
+  (if (!= line end-line)
+      (return None))
+  (= text (sub (sub (split-lines source) (- line 1)) [: start end]))
+  (= word (sub (.split text ".") 0))
+  (return (ife (python-name-p word) (py-name word) None)))
 
 ;; The project config files ruff reads (server.lpy watches them, so an edit
 ;; republishes the open documents' findings).
@@ -150,17 +222,18 @@
       (return f"{head} from line {(sub (list lpy-lines) 0)}{tail}"))
   (return (+ head tail)))
 
-(def lint [view source path :failed False]
+(def lint [view source path :failed-names (frozenset)]
   "The Findings of RULES on view, the full PythonView of the .lpy source
    (ruff-findings, linted as path), each placed exactly on the token it
    marks (lpy-diagnostic-range, as a tagged hint: a finding inside a
    macro's output never lands on the macro call, since that marks code
    that is the user's), less those a ; noqa on its .lpy line or the
    file's ; ruff: noqa names.  A finding that maps nowhere is dropped.
-   failed: a top-level form failed to compile, so the view lacks it
-   (compile-buffer) and USE-RULES are left out."
-  (= found [finding for finding in (ruff-findings view.text path)
-            if (not (and failed (in (sub finding "code") USE-RULES)))])
+   failed-names: the names the nodes the view lacks may use (failed-names
+   of the buffer's failures); a USE-RULES finding is dropped when its name
+   is one of them, or when its span holds no name and failed-names is not
+   empty (a failure whose nodes spell no name keeps it)."
+  (= found (ruff-findings view.text path))
   (if (not found)
       (return (list)))
   (= line-rules (comment-directives source NOQA))
@@ -176,6 +249,10 @@
     (if (or (is span None) (in code file-ignored)
             (directive-covers-p line-rules (sub (sub span 0) 0) code))
         (continue))
+    (when (and (in code USE-RULES) failed-names)
+      (= name (_finding-name source span))
+      (if (or (is name None) (in name failed-names))
+          (continue)))
     (.append result (Finding code (_lpy-message (sub finding "message") view source)
                              (.get finding "url") span)))
   (return result))

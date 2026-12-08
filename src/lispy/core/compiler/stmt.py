@@ -43,7 +43,12 @@ from lispy.core.utils import *
 
 
 def expr_wrapper(sexp):
-    return ast.Expr(value=(yield expr_steps(sexp)), **sexp.position_info)
+    # An expression statement is not recovered as a value: a stand-in there
+    # is an unused expression (a checker's warning on the user's form), and
+    # its statement's recovery stands in for it as well.
+    return ast.Expr(
+        value=(yield expr_steps(sexp, recoverable=False)), **sexp.position_info
+    )
 
 
 def do_p(sexp):
@@ -81,8 +86,8 @@ def assign_compile(sexp):
         return ast.AnnAssign(
             target=target_node,
             annotation=(yield expr_steps(annotation)),
-            # Decided on the compiled target: (sub a) compiles to the
-            # name a, which Python records in __annotations__ like a bare a.
+            # Decided on the compiled target: a name, which Python records in
+            # __annotations__, or an attribute or subscript, which it does not.
             simple=int(isinstance(target_node, ast.Name)),
             **value_dict,
             **sexp.position_info,
@@ -573,7 +578,8 @@ def literal_pattern_expr(sexp):
     elif constant_p(sexp) and atom_text(sexp) not in SPECIAL_CONSTANTS:
         expr = number_pattern_expr(sexp.value, sexp)
     else:
-        return (yield expr_steps(sexp))
+        # A stand-in name here would be a capture pattern.
+        return (yield expr_steps(sexp, recoverable=False))
     if expr is None:
         raise form_error(sexp, f"can sign only a number literal, got {sexp}", "pattern")
     return expr
@@ -1116,6 +1122,14 @@ def stmt_list_steps(sexp_list):
     from a worklist of operand iterators instead: a nest of them would
     otherwise copy each level's whole statement list into the level above,
     quadratic in the nesting.
+
+    Every body and statement list compiles here, so a statement that fails
+    is caught here, by the innermost list holding it: with no
+    COMPILE_RECOVERY (compiler/utils.py) the error goes on up (every entry
+    point but the LSP's), else the recovery's statements take its place. A
+    refused loaded expression is recovered before it gets here (expr_steps),
+    so what fails here is the statement's own shape, a target, a pattern or
+    an expression statement's own expression.
     """
     stmts = []
     pending = [iter(sexp_list)]
@@ -1127,7 +1141,12 @@ def stmt_list_steps(sexp_list):
         if do_form_p(sexp):
             pending.append(islice(sexp.list, 1, None))
             continue
-        stmt = yield stmt_steps(sexp)
+        try:
+            stmt = yield stmt_steps(sexp)
+        except Exception as error:
+            if not recovering_p():
+                raise
+            stmt = recovered(sexp, error, RECOVER_STATEMENT)
         if isinstance(stmt, list):
             stmts.extend(stmt)
         else:

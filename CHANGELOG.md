@@ -108,6 +108,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `(sub x)` with no index is refused ("(sub ...) is missing its index"),
+  as `(. x)` is. It compiled to `x` itself, so `(= (sub a) 1)` rebound `a`
+  and `(del (sub a))` deleted it.
 - nREPL: the server no longer waits for a plain eval before reading the next
   request, so an endless eval can be interrupted, and closing the client
   stops it, where before only killing the server did. A later non-eval

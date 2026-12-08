@@ -4,7 +4,7 @@ import pytest
 
 from lispy.core.errors import LispyCompileError
 from lispy.core.macro import compile_unit
-from lispy.tools import parse, src_to_python_org
+from lispy.tools import l2py_f, parse, src_to_python_org
 from tests.utils import stmt_to_dump
 
 
@@ -198,6 +198,29 @@ class TestAttributeNeedsAnAttribute:
         assert stmt_to_dump("(= (. a b) ^int 1)") == ast.dump(ast.parse("a.b: int = 1"))
 
 
+class TestSubscriptNeedsAnIndex:
+    """Python has no subscription without an index: (sub x) is refused in
+    every context at the whole form, never compiled to x itself, which bound
+    or deleted x in a target."""
+
+    MSG = "(sub ...) is missing its index: (sub value index...)"
+
+    @pytest.mark.parametrize(
+        "src",
+        ["(sub a)", "(f (sub a))", "(= (sub a) 1)", "(del (sub a))", "(+= (sub a) 1)"],
+    )
+    def test_positioned_at_the_form(self, src):
+        assert_refused_at(src, self.MSG, "(sub a)")
+
+    def test_refused_by_l2py(self, tmp_path):
+        path = tmp_path / "m.lpy"
+        path.write_text("(= (sub a) 1)\n")
+        with pytest.raises(LispyCompileError) as info:
+            l2py_f(str(path), no_lispy=True, format=False)
+        assert info.value.msg.startswith(self.MSG)
+        assert (info.value.lineno, info.value.offset) == (1, 4)
+
+
 class TestExpressionFormArity:
     """A malformed expression form is a LispyCompileError naming the problem
     and quoting the form's FORM_USAGE line, positioned at the form or at the
@@ -290,7 +313,6 @@ class TestExpressionFormArity:
     @pytest.mark.parametrize(
         ("lispy", "python"),
         [
-            ("(sub a)", "a"),
             ("(ife a b)", "b if a else None"),
             ("(ife a b c)", "b if a else c"),
             ("(or a)", "a"),

@@ -230,13 +230,128 @@ class TestLpyRange:
 
 
 class TestFailures:
-    def test_a_parse_error_is_no_view(self):
+    def test_a_parse_error_with_no_other_form_is_no_view(self):
         assert pv.compile_view("(print 1") is None
+        compiled = pv.compile_buffer("; note\n(def f []\n  (print 1\n")
+        assert compiled.view is None and compiled.stage == pv.PARSE_STAGE
+
+    LATER_DEF = '(def g []\n  (print "s")\n  (return undefined-x))\n'
+
+    @pytest.mark.parametrize(
+        ["broken", "message", "error_at"],
+        [
+            ("(def f []\n  (print (\n  (return 1))\n", "'(' was never closed", (3, 3)),
+            ("(def f []\n  (return 1)))\n", "unmatched ')'", (3, 14)),
+        ],
+    )
+    def test_a_parse_error_blanks_only_its_top_level_form(
+        self, broken, message, error_at
+    ):
+        # Defect: a parse error gives no view, so the rest of the buffer
+        # loses every diagnostic; or the blanked text moves the positions
+        # after it.
+        src = '(print "before")\n' + broken + "\n" + self.LATER_DEF
+        compiled = pv.compile_buffer(src)
+        assert compiled.view.text.split("\n")[2:] == [
+            "print('before')",
+            "",
+            f"def f() -> {pv.ANY_ALIAS}:",
+            "    ...",
+            "",
+            "def g():",
+            "    print('s')",
+            "    return undefined_x",
+        ]
+        [(region, error)] = compiled.failures
+        assert isinstance(region, pv.BlankedRegion)
+        assert error.msg.startswith(message)
+        assert (error.lineno, error.offset) == error_at
+        lines = broken.count("\n") + 1
+        assert (region.lineno, region.end_lineno) == (2, 2 + lines)
+        assert pv.lpy_range(
+            compiled.view, src, *gen_range(compiled.view.text, "undefined_x")
+        ) == gen_range(src, "undefined-x")
+
+    def test_each_broken_form_is_a_failure_beside_the_compile_failures(self):
+        # Defect: only the first parse error is blanked, or the parse
+        # errors drop the compile failures of what is left (or the reverse).
+        src = '(def f []\n  (print 1\n(= a 1)\n(= b ())\n(print "x\n(= c 2)\n'
+        compiled = pv.compile_buffer(src)
+        assert [line for line in compiled.view.text.split("\n") if " = " in line][
+            -3:
+        ] == ["a = 1", f"b = {pv.ANY_VALUE}", "c = 2"]
+        assert [
+            (type(form).__name__, form.lineno, form.col_offset)
+            for form, _ in compiled.failures
+        ] == [("BlankedRegion", 1, 0), ("Paren", 4, 5), ("BlankedRegion", 5, 0)]
+
+    def test_a_broken_form_keeps_the_names_it_binds_where_it_lies(self):
+        # Defect: a blanked form leaves nothing in the view, so every use of
+        # the def or name it binds is a false "not defined" (or "unbound",
+        # with its stand-in after the use); or the stand-in is positioned
+        # beyond its name, where a backend diagnostic lands on user code.
+        src = "(= a 1)\n(def h [x]\n  (print (\n(= v (\n(print (h 1) v)\n"
+        compiled = pv.compile_buffer(src)
+        lines = compiled.view.text.split("\n")
+        assert lines[2:] == [
+            "a = 1",
+            "",
+            f"def h(x: {pv.ANY_ALIAS}) -> {pv.ANY_ALIAS}:",
+            "    ...",
+            f"v = {pv.ANY_VALUE}",
+            "print(h(1), v)",
+        ]
+        # The stand-in's name maps onto the user's v (1-based line 4).
+        row = lines.index(f"v = {pv.ANY_VALUE}") + 1
+        assert pv.lpy_range(compiled.view, src, (row, 0), (row, 1)) == ((4, 3), (4, 4))
+
+    def test_a_column_0_docstring_line_is_no_form(self):
+        # Defect: blanking cuts at a column-0 line inside the docstring, so
+        # each half is a false unterminated string, its text compiles as
+        # code, and the real unclosed bracket is never reported.
+        src = '(def f []\n  "doc\n(not code)\nmore"\n  (print (\n(= b 2)\n'
+        compiled = pv.compile_buffer(src)
+        [(region, error)] = compiled.failures
+        assert (error.msg, error.lineno, error.offset) == (
+            "'(' was never closed",
+            5,
+            10,
+        )
+        assert (region.lineno, region.end_lineno) == (1, 6)
+        assert "not" not in compiled.view.text
+        assert compiled.view.text.endswith("\nb = 2")
+
+    def test_a_column_0_atom_after_a_broken_form_stays_in_the_view(self):
+        # Defect: only a column-0 bracket or quote ends the blanked region,
+        # so an atom there is blanked with the broken form.
+        src = "(def f []\n  (print (\nundefined-zz\n(= b 2)\n"
+        compiled = pv.compile_buffer(src)
+        assert compiled.view.text.split("\n")[-2:] == ["undefined_zz", "b = 2"]
+
+    def test_blanking_broken_forms_is_bounded_and_linear(self, time_bound):
+        # Defect: a round per line, per form or per nesting level that
+        # re-reads the whole buffer, or a round that blanks nothing new and
+        # loops.
+        # The good defs only give a per-form round something to re-read; their
+        # own compile cost is not the property, so there are few.
+        good = "(def g [x]\n  (return (+ x 1)))\n" * 200
+        deep = "(def f []\n  " + "(" * 20000 + "\n"
+        compiled = pv.compile_buffer(good + deep + good)
+        assert compiled.view.text.count("def g(x):") == 400
+        [(region, _)] = compiled.failures
+        assert region.lineno == 401
+        # Each stray closer is at the top level: one round blanks them all.
+        compiled = pv.compile_buffer("(\n" * 2000 + ")\n" * 3000)
+        assert compiled.failures[-1][0].lineno == 4001
+        # A form left open on every line, found one per round behind the
+        # string error that comes first, runs out of rounds.
+        assert pv.compile_buffer("(\n" * 300 + '"x\n').view is None
 
     @pytest.mark.parametrize(
         "src",
         [
             "(= 1 2)\n(= y 3)",  # compile error
+            "(do ())\n(= y 3)",  # a body's stand-in never reaches the module
             "(defmacro boom [] (raise (ValueError)))\n(boom)\n(= y 3)",  # macro fails
         ],
     )
@@ -249,19 +364,388 @@ class TestFailures:
         assert form.lineno == src.count("\n")
         assert isinstance(error, Exception)
 
+    def test_a_failed_statement_keeps_the_rest_of_its_def(self):
+        # Defect: an auto-paired () typed in a def body fails the whole
+        # top-level def, which leaves the view, so every diagnostic in it
+        # (the backend's undefined_x) is lost.
+        src = "(def f []\n  ()\n  (return undefined-x))\n(def g [] 1)"
+        compiled = pv.compile_buffer(src)
+        assert "    return undefined_x" in compiled.view.text.split("\n")
+        assert [(form.lineno, form.col_offset) for form, _ in compiled.failures] == [
+            (2, 2)
+        ]
+
+    def test_each_failed_statement_of_one_form_is_reported(self):
+        # Defect: the first failure ends the top-level form, so a second
+        # refusal in it is reported only once the first is mended.
+        src = (
+            "(def f []\n"
+            "  (class C []\n"
+            "    (def m [self]\n"
+            "      ()\n"
+            "      (= y 1)))\n"
+            "  (print (.foo ()))\n"
+            "  (return C))"
+        )
+        compiled = pv.compile_buffer(src)
+        assert [form.lineno for form, _ in compiled.failures] == [4, 6]
+        assert all(
+            isinstance(error, pv.LispyCompileError) for _, error in compiled.failures
+        )
+        lines = compiled.view.text.split("\n")
+        assert "            y = 1" in lines and "    return C" in lines
+
+    def test_a_body_whose_statements_all_fail_still_gives_a_view(self):
+        # Defects: a body left empty by its failed statements is no Python,
+        # so the buffer loses its whole view; a failed (= x ...) in a body
+        # leaves x undefined at its later uses there.
+        src = "(def f []\n  ())\n(def g []\n  (= x ())\n  (return x))\n(= z 1)"
+        view = pv.compile_view(src)
+        assert view is not None
+        g = next(s for s in view.tree.body if getattr(s, "name", None) == "g")
+        [assigned] = [s for s in g.body if isinstance(s, pv.ast.Assign)]
+        assert assigned.targets[0].id == "x"
+        assert isinstance(g.body[-1], pv.ast.Return)
+
+    def test_an_operands_failure_beside_a_macro_made_statements_is_kept(self):
+        # Defect: the macro's failed (while) statement, recorded at the
+        # call's lent span, swallowed the failure of the () in the user's
+        # (def f ...), which stays in the view, so that () went unreported.
+        src = "(defmacro bad [x] (return `(do ~x (while))))\n(bad (def f []\n  ()))"
+        compiled = pv.compile_buffer(src)
+        assert [form.lineno for form, _ in compiled.failures] == [2, 3]
+        assert "def f():" in compiled.view.text
+
+    @pytest.mark.parametrize(
+        ("src", "kept"),
+        [
+            ("(for x in (f ()) (yield x))", ["for x in f(V):", "    yield x"]),
+            ("(if (g ()) (return 1))", ["if g(V):", "    return 1"]),
+            ("(if (g ()) (= x 1) (= x 2))", ["if g(V):", "    x = 1", "    x = 2"]),
+            ("(= x (yield ()))", ["x = (yield V)"]),
+            ("(return (yield ()))", ["return (yield V)"]),
+        ],
+    )
+    def test_a_refused_value_keeps_its_statement(self, src, kept):
+        # Defect: a statement whose refused () is in an expression stands as
+        # `...`, dropping the returns, yields and bindings in it, so the
+        # backend reports false errors in user code ("None is not iterable"
+        # over a generator, a None operand, an undefined x).
+        compiled = pv.compile_buffer(f"(def f []\n  {src})")
+        lines = compiled.view.text.replace(pv.ANY_VALUE, "V").split("\n")
+        for line in kept:
+            assert "    " + line in lines
+        [(form, _)] = compiled.failures
+        assert isinstance(form, pv.Paren) and len(form) == 0
+
+    def test_a_refused_value_in_a_statement_a_macro_made_keeps_it(self):
+        # Defect: a statement a macro made (the if a when expands to)
+        # declines, so a () typed as its condition fails the whole def, which
+        # leaves the view as a stub and drops every diagnostic in it.
+        src = "(def f []\n  (when ()\n    (print undefined-name))\n  (return 1))"
+        compiled = pv.compile_buffer(src)
+        lines = compiled.view.text.split("\n")
+        assert "        print(undefined_name)" in lines and "    return 1" in lines
+        assert [(f.lineno, f.col_offset) for f, _ in compiled.failures] == [(2, 8)]
+
+    def test_a_failed_statement_a_macro_made_is_placed_at_the_call(self):
+        # Defect: a failed statement a macro made declines, so the def it
+        # sits in leaves the view, and with it every name the def binds.
+        src = "(defmacro mk [name] (return `(def ~name [] (while))))\n(mk q)\n(q)"
+        compiled = pv.compile_buffer(src)
+        assert "def q():" in compiled.view.text.split("\n")
+        assert [(f.lineno, f.col_offset) for f, _ in compiled.failures] == [(2, 0)]
+
+    def test_a_failed_statement_keeps_the_returns_and_yields_it_holds(self):
+        # Defect: a failed compound statement stands as `...`, so the
+        # function holding it is no generator and returns None.  A return
+        # in a def nested in it is that def's.
+        src = (
+            "(def gen [xs]\n"
+            "  (with [(open xs) as (f)]\n"
+            "    (yield 1)\n"
+            "    (def g [] (return 3))\n"
+            "    (return 2)))"
+        )
+        compiled = pv.compile_buffer(src)
+        gen = compiled.view.tree.body[-1]
+        assert [type(s).__name__ for s in gen.body] == ["Expr", "Return"]
+        assert isinstance(gen.body[0].value, pv.ast.Yield)
+
+    @pytest.mark.parametrize(
+        "src",
+        [
+            "(def f [] ^(g ()) ())",
+            "(deco (d ()) (def f [] ()))",
+            "(with [(open ()) as (f ())] 1)",
+        ],
+    )
+    def test_failures_never_nest(self, src):
+        # Defect: a def's body compiles before its annotation and
+        # decorators, so a failure in its body was recorded before the def's
+        # own, nested in it, and the cursor's failure there was the outer
+        # one.  Likewise a value recovered inside a statement that then
+        # fails on its own shape (a with's target).
+        failures = pv.compile_buffer(f"(def outer []\n  {src}\n  1)").failures
+        assert failures
+        spans = [
+            ((f.lineno, f.col_offset), (f.end_lineno, f.end_col_offset))
+            for f, _ in failures
+        ]
+        nested = [
+            (inner, outer)
+            for inner in spans
+            for outer in spans
+            if inner != outer and outer[0] <= inner[0] and inner[1] <= outer[1]
+        ]
+        assert nested == []
+
+    @pytest.mark.parametrize("expansion", ["`(+ (.foo) ~x)", "`(+ ~x (.foo))"])
+    def test_an_operands_failure_inside_a_macro_calls_failure_is_kept(self, expansion):
+        # Defect: the macro's (.foo) failure, recorded at the call's lent
+        # span, swallowed the failure of the user's own (f grid :k) inside
+        # the call (met before or after it), so that diagnostic was lost and
+        # a cursor on grid, its sentinel gone from the view with the operand,
+        # got no view at all.
+        src = (
+            f"(defmacro bad [x] (return {expansion}))\n"
+            "(def k [grid] (= z (bad (f gri|d :k))))\n(= after 1)"
+        )
+        text, line, col = at_bar(src)
+        failures = pv.compile_buffer(text).failures
+        assert [(f.lineno, f.col_offset, f.end_col_offset) for f, _ in failures] == [
+            (2, 19, 36),
+            (2, 24, 35),
+        ]
+        messages = [
+            d.message for d in server.compute_diagnostics(text, "file:///b.lpy")
+        ]
+        assert len(messages) == 2
+        assert any("missing its instance" in m for m in messages)
+        assert any(":k has no value" in m for m in messages)
+        view = pv.view_at_cursor(text, line, col)
+        assert view is not None and view.fallback is True
+
+    def test_a_lambda_holding_a_declined_yield_stands_as_the_any_value(self):
+        # Defect: the refused (f (yield 1) :k) declined for its yield, and
+        # every value around it declined the same error unwalked, past the
+        # fn whose scope that yield is, so the whole statement failed and
+        # the diagnostic at undefined-x was lost.
+        src = (
+            "(def k [grid]\n"
+            "  (print (g (fn [] (f (yield 1) :k))) undefined-x)\n"
+            "  (return 1))"
+        )
+        compiled = pv.compile_buffer(src)
+        assert f"print(g({pv.ANY_VALUE}), undefined_x)" in compiled.view.text
+        assert [(f.lineno, f.col_offset) for f, _ in compiled.failures] == [(2, 12)]
+
+    def test_a_refused_value_holding_a_yield_keeps_its_function_a_generator(self):
+        # Defect: the refused value stood as the Any value, dropping the
+        # yield in it, so g was no generator and its `return 2` made the
+        # backend report "int is not iterable" at the user's (for x in (g)).
+        src = "(def g []\n  (= v (f (yield 1) :k))\n  (return 2))"
+        compiled = pv.compile_buffer(src)
+        [g] = compiled.view.tree.body[-1:]
+        assert any(isinstance(n, pv.ast.Yield) for n in pv.ast.walk(g))
+        assert [f.lineno for f, _ in compiled.failures] == [2]
+
+    def test_a_declined_value_deep_in_calls_compiles_in_linear_time(self, time_bound):
+        # Defect: every value around a refused one holding a yield was handed
+        # the same error and walked its whole subtree to decline again, so
+        # compile time grew with the square of the depth (about 18 s here).
+        depth = 8000
+        src = (
+            "(def g []\n  (= v "
+            + "(f " * depth
+            + "(f (yield 1) :k)"
+            + ")" * depth
+            + "))\n"
+        )
+        compiled = pv.compile_buffer(src)
+        assert [f.lineno for f, _ in compiled.failures] == [2]
+
+    def test_a_refused_value_holding_a_walrus_keeps_its_name(self):
+        # Defect: the refused value stood as the Any value, dropping the
+        # walrus in it, so the user's later w was "not defined".  The
+        # declaration is positioned at w; a walrus in a nested lambda is
+        # that scope's.
+        src = "(def h []\n  (print (f (:= w 1) (fn [] (:= u 2)) :k))\n  (return w))"
+        compiled = pv.compile_buffer(src)
+        h = compiled.view.tree.body[-1]
+        [declared] = [s for s in h.body if isinstance(s, pv.ast.Assign)]
+        assert [t.id for t in declared.targets] == ["w"]
+        view = compiled.view
+        start = locate(view.text, "w = ")
+        assert pv.lpy_range(view, src, start, plus(start, 1)) == (
+            locate(src, "w 1"),
+            plus(locate(src, "w 1"), 1),
+        )
+
+    @pytest.mark.parametrize("src", ["(= (sub ()) 1)", "(del (sub ()))"])
+    def test_the_any_value_is_never_a_target(self, src):
+        # Defect: (sub x) with no index compiled to x itself, so a () there
+        # stood as the Any value and was rebound or deleted.
+        compiled = pv.compile_buffer(f"(def f []\n  {src}\n  1)")
+        targets = [
+            node
+            for node in pv.ast.walk(compiled.view.tree.body[-1])
+            if isinstance(node, pv.ast.Name)
+            and node.id == pv.ANY_VALUE
+            and not isinstance(node.ctx, pv.ast.Load)
+        ]
+        assert targets == []
+        assert [f.lineno for f, _ in compiled.failures] == [2]
+
+    def test_a_pattern_is_never_stood_in_for(self):
+        # A stand-in value in a pattern would be a capture pattern, which
+        # matches what the literal the user typed never does.
+        src = '(match x\n  (case b"\xe9" 1)\n  (case _ 2))'
+        compiled = pv.compile_buffer(src)
+        assert [f.lineno for f, _ in compiled.failures] == [1]
+        assert "case" not in compiled.view.text
+
+    def test_a_defmacro_body_never_recovers(self):
+        # Defect: the LSP's recovery reaches the compile of a defmacro body,
+        # which then succeeds past the error and defines a macro that every
+        # real run refuses.
+        src = "(defmacro mac []\n  ()\n  (return 1))\n(= y (mac))"
+        compiled = pv.compile_buffer(src)
+        assert [form.lineno for form, _ in compiled.failures] == [1]
+
+    RAISING_MACRO = '(defmacro bad-mac [x] (raise (ValueError "boom")))\n'
+
+    def test_a_raising_macro_call_costs_only_its_statement(self):
+        # Defect: a macro call whose expansion raises fails its whole
+        # top-level def, so every diagnostic of the rest of it is lost.
+        src = self.RAISING_MACRO + (
+            "(def f []\n  (bad-mac 1)\n  (return undefined-x))\n(= y 2)"
+        )
+        compiled = pv.compile_buffer(src)
+        assert "    return undefined_x" in compiled.view.text.split("\n")
+        assert "y = 2" in compiled.view.text
+        [(form, error)] = compiled.failures
+        assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 1)")
+        assert isinstance(error, ValueError) and str(error) == "boom"
+
+    def test_a_raising_macro_call_in_a_value_stands_as_any(self):
+        # Defect: the statement holding the failed call leaves the view, so
+        # what it binds and the rest of its value are lost.
+        src = self.RAISING_MACRO + "(def f []\n  (= y (+ 1 (bad-mac 2)))\n  (return y))"
+        compiled = pv.compile_buffer(src)
+        lines = compiled.view.text.split("\n")
+        assert f"    y = 1 + {pv.ANY_VALUE}" in lines and "    return y" in lines
+        [(form, _)] = compiled.failures
+        assert (form.lineno, form.col_offset) == locate(src, "(bad-mac 2)")
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "(match x (case (bad-mac 1) 1))",
+            "(def (bad-mac 1) [] 1)",
+            "(fn [(bad-mac 1)] 1)",
+            "(import (bad-mac 1))",
+            "(from m [(bad-mac 1)])",
+            "(= (bad-mac 1) 1)",
+            "((bad-mac 1) 2)",
+        ],
+    )
+    def test_a_raising_macro_call_in_a_checked_slot_reports_its_own_error(
+        self, statement
+    ):
+        # Defect: the call's stand-in reaches a slot whose shape is checked
+        # (a pattern, a def's name, a parameter, an import name), which
+        # refuses it with a shape error ("pattern expected", "expects a
+        # name") where lpy reports the macro's own error; or the error is
+        # placed at the statement, not the call.
+        src = self.RAISING_MACRO + statement + "\n(= y 2)"
+        compiled = pv.compile_buffer(src)
+        [(form, error)] = compiled.failures
+        # The failure is the statement, which left the view; its error is
+        # the macro's, at the call.
+        assert (form.lineno, form.col_offset) == (2, 0)
+        assert error.msg == "boom" and isinstance(error.__cause__, ValueError)
+        assert (error.lineno, error.offset - 1) == locate(src, "(bad-mac 1)")
+        assert compiled.view.text.endswith("y = 2")
+
+    @pytest.mark.parametrize(
+        "statement",
+        ["(= (bad-mac 1) (len gri|d))", "(match grid (case (bad-mac 1) (len gri|d)))"],
+    )
+    def test_a_cursor_in_a_statement_a_failed_call_took_out_gets_a_fallback(
+        self, statement
+    ):
+        # Defects: the failure is recorded at the call alone while the whole
+        # statement left the view, so a cursor elsewhere in it is in no
+        # failure and gets no view; or the fallback, whose error lies at the
+        # closed call, never unwraps the failed statement around the cursor.
+        [src, line, col] = at_bar(
+            self.RAISING_MACRO + "(def k [grid] " + statement + ")"
+        )
+        compiled = pv.compile_buffer(src)
+        [form, error] = pv._cursor_failure(compiled, line, col)
+        assert (form.lineno, form.col_offset) == locate(src, statement[:2])
+        assert error.msg == "boom"
+        view = pv.view_at_cursor(src, line, col)
+        assert view is not None and view.fallback
+        assert view.partial == "gri" and "len(gri)" in view.text
+
+    def test_a_raising_macro_call_never_recovers_outside_the_lsp(self):
+        # Defect: the stand-in for a failed call reaches a real compile,
+        # which then goes on past the macro's error.
+        from lispy.core.macro import compile_unit
+
+        src = self.RAISING_MACRO + "(def f []\n  (bad-mac 1))"
+        with pytest.raises(ValueError, match="boom"):
+            compile_unit(parser.parse(src), {"__name__": "m"})
+
+    def test_a_failed_macro_calls_lent_operand_falls_back_at_the_cursor(self):
+        # Defect: the failed call another macro made is recorded at that
+        # macro's lent span with none of the user's operands in the view,
+        # yet a cursor on one keeps the view, which lacks it, so the cursor
+        # gets no view at all.
+        src = (
+            "(defmacro refuse [x]\n"
+            "  (from lispy.core.errors [LispyCompileError])\n"
+            '  (raise (LispyCompileError "no" None)))\n'
+            "(defmacro outer [x] (return `(refuse ~x)))\n"
+            "(def k [grid] (print (outer gri|d)))\n(= after 1)"
+        )
+        view = pv.view_at_cursor(*at_bar(src))
+        assert view is not None and view.fallback is True
+
+    def test_a_required_modules_error_fails_the_require(self, tmp_path, monkeypatch):
+        # Defect: the LSP's recovery reaches the import a require runs, so a
+        # module with a refused statement imports in the editor (and its
+        # macros expand) where every real run fails it.
+        (tmp_path / "pvbadreq.lpy").write_text(
+            "(def helper []\n  ()\n  1)\n(defmacro two [] (return 2))\n"
+        )
+        monkeypatch.delitem(sys.modules, "pvbadreq", raising=False)
+        try:
+            compiled = pv.compile_buffer(
+                "(require pvbadreq)\n(= y 1)", search_dirs=(str(tmp_path),)
+            )
+        finally:
+            sys.modules.pop("pvbadreq", None)
+        [(form, error)] = compiled.failures
+        assert form.lineno == 1
+        assert isinstance(error, SyntaxError) and error.lineno == 2
+        assert compiled.view.text == "y = 1"
+
 
 FAILED_FORMS = """"Doc."
 (from __future__ [annotations])
 (def f [x ^int y :z 1 *a :k 2 **kw])
 (async-def af [p])
-(class C []
-  (def m [self]))
+(class C [:metaclass]
+  (def m [self] 1))
 (deco d (def h [a]))
 (def g[T] [])
 (def bad-params [:x 1 y])
-(= v (while))
-(= a.b (while))
-(defmacro mac [x] (return `(def ~x [] (while))))
+(= v)
+(= a.b)
+(defmacro mac [x] (return `(def ~x [:y] 1)))
 (mac q)
 (def when [] 1)
 (= ok 1)
@@ -317,7 +801,7 @@ class TestFailedForms:
         # Defect: only the first target of (= a b v) (a = b = v) is
         # declared, so b is a false "is not defined" at its uses; an
         # annotation is no target.
-        view = view_of("(= a b (while))\n(= t ^int (while))\n(print a b t)")
+        view = view_of("(= a b 1 2)\n(= t ^int 1 2)\n(print a b t)")
         assert module_bindings(view) == [
             ("Assign", "a"),
             ("Assign", "b"),
@@ -369,8 +853,8 @@ class TestFailedForms:
         view = view_of(src)
         start = locate(view.text, "v = ___lpy_any_value")
         assert pv.lpy_range(view, src, start, plus(start, 1)) == (
-            locate(src, "v (while)"),
-            plus(locate(src, "v (while)"), 1),
+            locate(src, "v)"),
+            plus(locate(src, "v)"), 1),
         )
         plumbing = [
             gen_range(view.text, "___lpy_any", nth)
@@ -456,6 +940,29 @@ class TestCursor:
         view = pv.view_at_cursor(*at_bar(src))
         assert view.fallback is True
         assert (view.partial, view.text) == ("fo", "my_x = 1\n\ndef f():\n    my_x.fo")
+
+    @pytest.mark.parametrize(
+        ["expansion", "fallback"],
+        [
+            # The refused (.foo) is the macro's; the user's (len grid) stays.
+            ("`(+ (.foo) ~x)", False),
+            # The refused (sub ...) holds the user's (len grid): it is gone.
+            ("`(sub ~x)", True),
+        ],
+    )
+    def test_a_failure_at_a_macro_calls_span_falls_back_only_for_its_own_operand(
+        self, expansion, fallback
+    ):
+        # Defect: a failure recorded at a macro call's lent span held every
+        # cursor inside the call, so a cursor on an operand still in the view
+        # fell back to the prefix, which never shows the rest of the buffer.
+        src = (
+            f"(defmacro bad [x] (return {expansion}))\n"
+            "(def k [grid] (= z (bad (len gri|d))))\n(= after 1)"
+        )
+        view = pv.view_at_cursor(*at_bar(src))
+        assert view.fallback is fallback
+        assert ("after = 1" in view.text) is not fallback
 
     def test_unbalanced_buffer_falls_back_to_the_prefix(self):
         src = "(= my-x 1)\n(print my-x.fo\n(def g [] 1)"

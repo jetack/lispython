@@ -40,7 +40,7 @@
 (from lispy.form-docs [BINDABLE-FORMS BUILTIN-MACROS BUILTIN-MACRO-MODULES MACRO-TAG
                        OWN-NAME-TAGS OWN-TAG-KINDS SPECIAL-FORM-DOCS
                        TYPE-ALIAS-DOC hover-markdown])
-(from lispy.lsp.python-view [COMPILE-STAGE CURSOR-SENTINEL DEFAULT-PYREFLY-PRESET
+(from lispy.lsp.python-view [BlankedRegion COMPILE-STAGE CURSOR-SENTINEL DEFAULT-PYREFLY-PRESET
                              FROM-HEADS GENERATED-PREFIX IMPORT-HEADS IMPORT-ONLY-HEADS
                              PARSE-STAGE ViewCache caret-forms caret-tokens code-symbol-p
                              state-entry-p
@@ -896,7 +896,7 @@
    it names (error-head-span, on the reader's line, reader-line) with its
    bare msg, whose str adds a (file, line N) the range already gives; any
    other error, or one with no line, is ranged over the head of form, the
-   top-level form that raised it, when given (a macro's ValueError, a
+   statement or top-level form that raised it, when given (a macro's ValueError, a
    required module's error at its require), else the first character of
    source.  A SyntaxError of another file (other-file-location) says its msg
    with that file's absolute path, and its line when it has a lineno, since
@@ -935,8 +935,10 @@
 
 (def compute-diagnostics [source uri :compiled None :doc None]
   "lispython's own diagnostics of source, document uri's text: its parse
-   error, an Error, alone; else one Warning per top-level form that failed
-   (CompiledBuffer failures, in source order; an error naming no buffer
+   error, an Error, alone when it made no view (PARSE-STAGE); else an Error
+   per parse error past which it was read (a BlankedRegion failure) and one
+   Warning per value, statement or top-level form
+   that failed (CompiledBuffer failures, in source order; an error naming no buffer
    position is placed at its form's head, error-diagnostic) and for a
    failed unit start (COMPILE-STAGE), Warnings since macro expansion depends on the runtime
    environment (imports must resolve); a module the compile cannot import
@@ -951,8 +953,11 @@
   (= failures (list compiled.failures))
   (if (== compiled.stage COMPILE-STAGE)
       (.append failures (, None compiled.error)))
-  (return [(error-diagnostic error source uri lsp.DiagnosticSeverity.Warning
-                             "Compile warning: " :doc doc :form form)
+  (return [(ife (isinstance form BlankedRegion)
+                (error-diagnostic error source uri lsp.DiagnosticSeverity.Error
+                                  "Parse error: " :doc doc)
+                (error-diagnostic error source uri lsp.DiagnosticSeverity.Warning
+                                  "Compile warning: " :doc doc :form form))
            for [form error] in failures
            if (not (isinstance error ModuleNotFoundError))]))
 
@@ -1190,8 +1195,10 @@
   ;; about 10 ms that runs no user macro, so to-thread (a shared worker) is
   ;; safe, unlike a compile (compile-or-give-up).
   (= lint (ife (and (is-not run.view None) backends.ruff-diagnostics)
-               (asyncio.ensure-future (asyncio.to-thread ruff-diagnostics doc run.view
-                                                         :failed (bool compiled.failures)))
+               (asyncio.ensure-future
+                 (asyncio.to-thread ruff-diagnostics doc run.view
+                                    :failed-names (ruff-lint.failed-names
+                                                    compiled.failures run.view)))
                None))
   (if (and (is-not run.view None)
            (.document-changed backends doc.uri doc.source run.view))
@@ -1328,8 +1335,9 @@
 (async-def publish-run [run]
   "Publish run's diagnostics if it is still its document's latest: lispython's
    own, and the backend's only when the buffer made a view (a parse error
-   wins: the backend's last set is for another text; a form that failed is
-   only left out of the view, compile-buffer) and they
+   that left no view wins: the backend's last set is for another text; a
+   form that failed, or a broken form blanked past, is only left out of the
+   view, compile-buffer) and they
    were published for that view's text (mapped-backend-diagnostics), then
    Ruff's (run.ruff) less those a backend diagnostic duplicates
    (unduplicated-ruff)."
@@ -3705,18 +3713,19 @@
                        [lsp.DiagnosticTag.Unnecessary]
                        None))))
 
-(def ruff-diagnostics [doc view :failed False]
+(def ruff-diagnostics [doc view :failed-names (frozenset)]
   "Ruff's findings on view, the full view of doc (a snapshot), as the
    editor's diagnostics (ruff_lint.lint, linted as doc's document-path;
-   failed: a form of it failed to compile); [] when the lint fails
-   (logged).  Run in a thread: it waits on ruff."
+   failed-names: ruff_lint.failed-names of doc's compile failures); []
+   when the lint fails (logged).  Run in a thread: it waits on ruff."
   (try
     (= path (to-fs-path doc.uri))
     (if (is-not path None)
         (= path (document-path path (workspace-folders))))
     (= lines (source-lines doc.source))
     (return [(ruff-diagnostic doc lines finding)
-             for finding in (ruff-lint.lint view doc.source path :failed failed)])
+             for finding in (ruff-lint.lint view doc.source path
+                                            :failed-names failed-names)])
     (except [Exception]
       (.exception logger "lispython LSP: ruff lint failed for %s" doc.uri)
       (return (list)))))

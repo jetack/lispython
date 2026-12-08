@@ -64,6 +64,15 @@ class LispyCompileError(SyntaxError):
     """
 
     def __init__(self, msg, sexp=None, *, filename=None, text=None):
+        # A refusal at a failed macro call's stand-in (only the LSP's
+        # recovering compile makes one) is that call's own failure: every
+        # refusal is built here with the node at fault, so this is the one
+        # place that knows it, and the LSP reports the call's error instead
+        # (python_view _failure-at), as lpy, which expands before it
+        # compiles, does.
+        from lispy.core.nodes import FailedMacroCall
+
+        self.failed_call = sexp if isinstance(sexp, FailedMacroCall) else None
         pos = sexp.position_info if sexp is not None else {}
         lineno = pos.get("lineno") or None
         col = pos.get("col_offset")

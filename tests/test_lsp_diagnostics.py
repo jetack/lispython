@@ -2332,12 +2332,13 @@ def published_marks(
 
 
 # A buffer with failed forms: a def with no body (whose signature the
-# compiler accepts), a class whose method has none, a user macro's call that
-# expands to a failing def, and uses of each beside an undefined name.
+# compiler accepts), a class whose base list is refused, a user macro's call
+# that expands to a def with a failing body, and uses of each beside an
+# undefined name.
 FAILED_FORMS_BUFFER = (
     "(def f [x])\n"
-    "(class C []\n"
-    "  (def m [self]))\n"
+    "(class C [:metaclass]\n"
+    "  (def m [self] 1))\n"
     "(defmacro mk [name] (return `(def ~name [] (while))))\n"
     "(mk q)\n"
     "(= c ^C (C 1))\n"
@@ -2354,20 +2355,150 @@ def test_a_failed_form_keeps_the_rest_of_the_buffers_backend_diagnostics(
     # def or class leaves its name undefined at every use, a false
     # diagnostic on f, C and ^C; the class placeholder is a variable, which
     # an annotation refuses; a call of the failed def with too many
-    # arguments is no longer reported; a failed macro call declares a name
-    # its expansion might bind (q is undefined: the form is left out).
+    # arguments is no longer reported; the def a macro call makes is lost
+    # with the statement failing in its body (a false undefined q).
     own, found = published_marks(
-        run_on_loop, real_backends, backend_project, monkeypatch, FAILED_FORMS_BUFFER, 3
+        run_on_loop, real_backends, backend_project, monkeypatch, FAILED_FORMS_BUFFER, 2
     )
-    assert own == [(0, "(def"), (2, "(def"), (4, "(mk")]
-    assert found == [(6, "q"), (6, "undefined-name"), (7, "2")]
+    assert [line for line, _ in own] == [0, 1, 4]
+    assert own[2] == (4, "(mk")
+    assert found == [(6, "undefined-name"), (7, "2")]
+
+
+def test_a_failed_statement_keeps_its_defs_backend_diagnostics(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: an auto-paired () typed in a def body fails the whole def, so
+    # the backend's diagnostics on the rest of it are lost.
+    source = "(def f []\n  ()\n  (return undefined-name))\n"
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert [line for line, _ in own] == [1]
+    assert found == [(2, "undefined-name")]
+
+
+def test_a_raising_macro_call_keeps_its_defs_backend_diagnostics(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: a macro call whose expansion raises fails its whole def, so
+    # the backend's diagnostics on the rest of it are lost.
+    source = (
+        "(defmacro bad-mac [x] (raise (ValueError x)))\n"
+        "(def f []\n  (bad-mac 1)\n  (return undefined-name))\n"
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert own == [(2, "(bad-mac")]
+    assert found == [(3, "undefined-name")]
+
+
+@pytest.mark.parametrize(
+    ["broken", "mark"],
+    [
+        ("(def f []\n  (print (\n  (return 1))\n", (2, "(print")),
+        ("(def f []\n  (return 1)))\n", (2, ")")),
+        ('(def f []\n  "doc\n(not code)\nmore"\n  (print (\n', (5, "(")),
+    ],
+    ids=["unclosed paren", "extra paren", "column-0 docstring line"],
+)
+def test_a_parse_error_keeps_the_rest_of_the_buffers_backend_diagnostics(
+    run_on_loop, real_backends, backend_project, monkeypatch, broken, mark
+):
+    # Defect: a parse error publishes only itself, so the backend's
+    # diagnostics on the forms around the broken one are lost; or they land
+    # off their word once the broken form is blanked; or a column-0 line in
+    # a docstring is taken for a form, which cuts the string in two (false
+    # unterminated strings, its text compiled as code).
+    source = (
+        "(print undefined-a)\n"
+        + broken
+        + '(def g []\n  (print "s")\n  (return undefined-b))\n'
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 2
+    )
+    assert own == [mark]
+    later = broken.count("\n") + 3
+    assert found == [(0, "undefined-a"), (later, "undefined-b")]
+
+
+def test_a_parse_error_keeps_the_names_its_form_binds(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defect: the broken form's text is blanked with nothing in its place,
+    # so each use of the def or name it binds is a false "not defined".
+    source = "(def h [x]\n  (print (\n(= v (\n(print (h 1) v undefined-name)\n"
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert [line for line, _ in own] == [1, 2]
+    assert found == [(3, "undefined-name")]
+
+
+def test_a_failed_return_or_yield_keeps_what_its_function_returns(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defects: a failed (return ...) standing as `...` makes the function
+    # return None, so a later (+ (f) 1) is a false None operand; a failed
+    # (yield ...) standing as `...` makes a generator a function returning
+    # None, so iterating it is a false "None is not iterable".
+    source = (
+        "(def f []\n"
+        "  (return ()))\n"
+        "(def g []\n"
+        "  (yield ()))\n"
+        "(def h []\n"
+        "  (yield-from ()))\n"
+        "(print (+ (f) 1) undefined-name)\n"
+        "(for x in (g) (print x))\n"
+        "(for x in (h) (print x))\n"
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert [line for line, _ in own] == [1, 3, 5]
+    assert found == [(6, "undefined-name")]
+
+
+def test_a_refused_value_keeps_its_statement_for_the_backend(
+    run_on_loop, real_backends, backend_project, monkeypatch
+):
+    # Defects: a () typed in a for's iterable or an if's test stood the
+    # whole statement as `...`, so a generator was no generator (a false
+    # "None is not iterable" at (gen 1)), a function returned None (a false
+    # None operand) and a name both branches bind was undefined; a () typed
+    # as a when's condition (a statement the macro made) stubbed the whole
+    # def, dropping the undefined name inside it.
+    source = (
+        "(def f [a] (return a))\n"
+        "(def gen []\n"
+        "  (for x in (f ()) (yield x)))\n"
+        "(def g []\n"
+        "  (if (f ()) (return 1) (return 2)))\n"
+        "(def h []\n"
+        "  (if (f ()) (= x 1) (= x 2))\n"
+        "  (return x))\n"
+        "(def k []\n"
+        "  (when ()\n"
+        "    (print undefined-name))\n"
+        "  (return 1))\n"
+        "(for y in (gen) (print y))\n"
+        "(print (+ (g) 1) (+ (h) 1))\n"
+    )
+    own, found = published_marks(
+        run_on_loop, real_backends, backend_project, monkeypatch, source, 1
+    )
+    assert own == [(2, "("), (4, "("), (6, "("), (9, "(")]
+    assert found == [(10, "undefined-name")]
 
 
 @pytest.mark.parametrize(
     "source",
     [
-        "(= x (while))\n(def x [a]\n  (return a))\n(print undefined-name)\n",
-        "(def x [a]\n  (return a))\n(= x (while))\n(print undefined-name)\n",
+        "(= x)\n(def x [a]\n  (return a))\n(print undefined-name)\n",
+        "(def x [a]\n  (return a))\n(= x)\n(print undefined-name)\n",
     ],
     ids=["placeholder-first", "def-first"],
 )
@@ -2408,7 +2539,7 @@ def test_a_placeholder_is_unreported_in_a_strict_mode(
             strict,
             project,
             monkeypatch,
-            "(= x (while))\n(print undefined-name)\n",
+            "(= x)\n(print undefined-name)\n",
             1,
         )
     finally:
