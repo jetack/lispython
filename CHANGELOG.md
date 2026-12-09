@@ -44,12 +44,14 @@ follows [Semantic Versioning](https://semver.org/).
   package beside it (`scripts/x.lpy` importing `scripts/helper.py` or
   `scripts/helpers/util.py`, as `lpy scripts/x.lpy` does) resolves under
   every backend, also for the first unsaved buffer of a new script
-  directory. basedpyright gives each script its exact search list; ty finds
-  a script's siblings through its own lookup in the importing file's
-  directory and those above it, so under ty a sibling module loses to a
-  same-named module in the project's search paths, a file in a subdirectory
-  of a script directory also resolves its parents' modules, and a file-link
-  script searches its link's directory.
+  directory. basedpyright gives each script its exact search list, pyrefly
+  one search list per directory, and ty finds a script's siblings through
+  its own lookup in the importing file's directory and those above it. So
+  under ty a sibling module loses to a same-named module in the project's
+  search paths and a file in a subdirectory of a script directory also
+  resolves its parents' modules, and under ty and pyrefly alike a script
+  linked into the project from elsewhere (a file link) searches its link's
+  directory, not its real file's. Use basedpyright where those matter.
 - LSP: completion, hover, signature help, go-to-definition and references
   answer Python names through the backend (members after a `.`, scopes,
   imports, library signatures and docs), placed on the `.lpy` text, while
@@ -74,7 +76,10 @@ follows [Semantic Versioning](https://semver.org/).
   its top-level form). The rest of the buffer keeps its backend and Ruff
   diagnostics, completion and navigation, and the names a left-out form
   plainly binds (a `def`, `class`, `=` or import, as far as it was written)
-  stay defined.
+  stay defined. While code is left out, Ruff's `F401` and `F811` are not
+  reported for a name that code may use, and not at all while a left-out
+  part is a macro call that raised, holds a macro call, or is a form a parse
+  error broke, since those may use any name.
 - LSP: completion after a required module's name and a dot (`mod.|` after
   `(require mod)`, `m.|` after `(require mod as m)`) offers that module's
   macros, beside the backend's members, and with no backend at all.
@@ -225,23 +230,21 @@ follows [Semantic Versioning](https://semver.org/).
   `ok?` and `_>foo`, and a part that is no name (a keyword such as `class`)
   is refused with a positioned compile error,
   `<command line>:1:1: error: ...`.
-- LSP: a `.lpy` in a plain subdirectory of a workspace folder (no
-  `__init__`) is named as a module of that namespace package
-  (`scripts/tool.lpy` is `scripts.tool`, imported from the folder), so its
-  `__name__`/`__package__` at compile time differ from before. It also
-  stays the script `lpy scripts/tool.lpy` runs: its own directory (as `lpy`
-  runs it) and its import root are searched by its compile, the local
-  definition fallback and the backend alike, so a bare require or import of
-  a sibling still resolves.
-- LSP: a module inside a regular package (`src/pkg/m.lpy`, or
-  `tools/mypkg/a.lpy` in a namespace directory) is analysed as
-  `import pkg.m` sees it, with its import root alone: its own directory is
-  no longer on `sys.path` while its macros run, so a bare sibling
+- LSP: each `.lpy` is analysed in the one way `python` would run it, and
+  its compile, go-to-definition and the backend search the same
+  directories. A file outside every regular package (`scripts/tool.lpy`,
+  even in a directory with no `__init__`) is a script, as
+  `lpy scripts/tool.lpy` runs it: it searches the directory of its real
+  file, so a bare require or import of a sibling resolves, and it has no
+  package, so a relative `require` or `from` in it fails as in that run. A
+  module inside a regular package (`src/pkg/m.lpy`, or `tools/mypkg/a.lpy`
+  where `mypkg` has an `__init__`) is analysed as `import pkg.m` sees it,
+  searching its import root and never its own directory, so a bare sibling
   `(require helper)` there loads no macros (a "module not found" warning),
   as `import pkg.m` finds no `helper` either; write `(require pkg.helper)`
-  or `(require .helper)`. The
-  compile, go-to-definition and the backend now search the same
-  directories.
+  or `(require .helper)`. Either also searches what an editable install of
+  the project puts on `sys.path` (its `src`, or its root for a flat
+  package).
 - The `lpy` REPL and CLI no longer put the working directory's package root
   on `sys.path` or set the REPL's `__package__` to the working directory's
   package when `lispy.tools` is imported: `__main__` is in no package
@@ -457,14 +460,18 @@ follows [Semantic Versioning](https://semver.org/).
   nothing, for go-to-definition and the index of a file's requires alike,
   and it consults only the import hooks Python consults after its own path
   search.
-- The LSP and the nREPL resolve a relative `require` or `from` in a
-  namespace package (a directory with no `__init__`) as the importer does:
-  `ns/a.lpy` is `ns.a`, so `(require .mac)` compiles and go-to-definition
-  finds `ns/mac.lpy`. The LSP counts namespace packages up to the nearest
-  of the document's workspace folder and its `src`; the nREPL up to the
-  nearest `sys.path` entry as the server started. A directory that is no
-  identifier, or has a module file of its name beside it, is no namespace
-  package.
+- The LSP and the nREPL name a module of a regular package that lies in
+  namespace directories (no `__init__`) as the importer does:
+  `tools/mypkg/a.lpy`, where only `mypkg` has an `__init__`, is
+  `tools.mypkg.a`, so its `(require .mac)` compiles and go-to-definition
+  finds `tools/mypkg/mac.lpy`. The LSP counts namespace directories up to
+  the nearest of the document's workspace folder and its `src`; the nREPL
+  up to the nearest `sys.path` entry as the server started. A directory
+  that is no identifier, or has a module file of its name beside it, is no
+  namespace package. A file outside every regular package (`ns/a.lpy`) is a
+  script with no package, as `lpy ns/a.lpy` runs it, so a relative
+  `require` in it fails in the LSP, the nREPL and that run alike (only
+  `lpy -m ns.a` imports it as `ns.a`).
 - A malformed `require` (`(require mod a b)`, `(require mod as)`,
   `(require mod * as m)`, `(require)`, a non-name in its list) is a compile
   error at the part at fault, instead of a Python `ValueError` or
