@@ -28,6 +28,7 @@ import pytest
 import lispy  # registers the .lpy importer
 from lispy.core import nodes, parser
 from lispy.core.importer import lpy_cache_path, package_root, renames_modules_p
+from tests.utils import venv_layout, venv_version
 
 pv = importlib.import_module("lispy.lsp.python_view")
 server = importlib.import_module("lispy.lsp.server")
@@ -62,22 +63,24 @@ def view_of(src):
     return view
 
 
-def fake_venv(project, lispython=False):
-    """Make project/.venv look like a virtualenv (pyvenv.cfg, an interpreter
-    file, a site-packages, with a lispython dist-info when lispython) and
-    return its interpreter's path; nothing in it runs."""
+def fake_venv(project):
+    """Make project/.venv look like a virtualenv of this Python (pyvenv.cfg,
+    an interpreter file, a site-packages) and return (interpreter,
+    site-packages); nothing in it runs."""
     venv = project / ".venv"
-    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python, site = venv_layout(venv)
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_text("")
-    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    site = venv / "lib" / "python3.99" / "site-packages"
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n" + venv_version())
     site.mkdir(parents=True, exist_ok=True)
-    if lispython:
-        info = site / "lispython-0.1.dist-info"
-        info.mkdir()
-        (info / "METADATA").write_text("Name: lispython\nVersion: 0.1\n")
-    return python
+    return python, site
+
+
+def install_lispython(site):
+    """Give site-packages site a lispython dist-info."""
+    info = site / "lispython-0.1.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Name: lispython\nVersion: 0.1\n")
 
 
 class TestNames:
@@ -2968,7 +2971,7 @@ class TestShadows:
         # A .venv made after the server started is the backend's
         # interpreter from then on, as for `python`, ty, pyright, pyrefly.
         fake_venv(project)
-        assert root.python == str(link / ".venv" / "bin" / "python")
+        assert root.python == str(venv_layout(link / ".venv")[0])
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "x"))
         assert os.fspath(pv.view_root_for(str(project))).startswith(
             str(tmp_path / "x" / "lispython")
@@ -3113,11 +3116,15 @@ class TestShadows:
         # hides the stdlib module; the view's own lispy imports (a defmacro
         # scope's) are unresolved when the .venv has no lispython, or this
         # process's whole site-packages is searched to resolve them; the
-        # shadow sweep removes the link to lispy; or it stays lent once the
-        # .venv has its own lispython.
+        # shadow sweep removes the link to lispy; it is not lent because
+        # another Python's site-packages in the .venv (one recreated in
+        # place) holds a lispython its interpreter never imports; a config
+        # written for a bare view root path misses the .venv; or it stays
+        # lent once the .venv has its own lispython.
         project = tmp_path / "project"
         project.mkdir()
-        python = fake_venv(project)
+        python, site = fake_venv(project)
+        install_lispython(project / ".venv" / "lib" / "python3.1" / "site-packages")
         view_root = pv.view_root_for(str(project), cache_home=str(tmp_path / "c"))
         root = pathlib.Path(view_root.path)
         lent = [str(root), str(project), str(root / ".lispy")]
@@ -3133,7 +3140,7 @@ class TestShadows:
         pyrefly = toml(pv.write_pyrefly_config(str(project), view_root))
         assert pyrefly["python-interpreter-path"] == str(python)
         assert pyrefly["search-path"] == lent
-        ty = toml(pv.write_ty_config(str(project), view_root))["environment"]
+        ty = toml(pv.write_ty_config(str(project), str(root)))["environment"]
         assert ty["python"] == str(project / ".venv")
         assert ty["root"] == lent
         link = root / ".lispy" / "lispy"
@@ -3144,7 +3151,7 @@ class TestShadows:
         pv.write_shadows(str(project), view_root)
         assert link.is_symlink()
         # The .venv's own lispython answers its imports, as at runtime.
-        fake_venv(project, lispython=True)
+        install_lispython(site)
         ty = toml(pv.write_ty_config(str(project), view_root))["environment"]
         assert ty["root"] == [str(root), str(project)]
         assert not (root / ".lispy").exists()

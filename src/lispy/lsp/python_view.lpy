@@ -2071,13 +2071,49 @@
                  (osp.join prefix "bin" "python")))
   (return (ife (osp.isfile python) python None)))
 
+(def _venv-version [prefix]
+  "The major.minor of the Python the virtualenv at prefix was made for, read
+   from its pyvenv.cfg (version_info, which uv writes, else version, which
+   venv writes), or None when it records neither."
+  (= found {})
+  (try
+    (with [(open (osp.join prefix "pyvenv.cfg") "r" :encoding "utf-8") as f]
+      (for line in f
+        (= [key sep value] (.partition line "="))
+        (if sep
+            (= (sub found (.strip key)) (.strip value)))))
+    (except [(, OSError ValueError)]
+      (return None)))
+  (= version (or (.get found "version_info") (.get found "version")))
+  (if (not version)
+      (return None))
+  (= parts (sub (.split version ".") [: 2]))
+  (return (ife (and (== (len parts) 2) (all ((.isdigit part) for part in parts)))
+               (.join "." parts)
+               None)))
+
+(def _venv-site-packages [prefix]
+  "The site-packages directories the interpreter of the virtualenv at
+   prefix searches: lib/python<major.minor>[t]/site-packages for the
+   version its pyvenv.cfg records (never another version's, which a venv
+   recreated in place keeps), else every lib/python*/site-packages; and
+   Lib/site-packages, the Windows layout."
+  (= version (_venv-version prefix))
+  (= lib (osp.join (glob.escape prefix) "lib"))
+  (= sites (ife (is version None)
+                (glob.glob (osp.join lib "python*" "site-packages"))
+                (+ (glob.glob (osp.join lib f"python{version}" "site-packages"))
+                   (glob.glob (osp.join lib f"python{version}t" "site-packages")))))
+  (return (+ sites [(osp.join prefix "Lib" "site-packages")])))
+
 (def _holds-lispython-p [prefix]
   "Whether the virtualenv at prefix has a lispython distribution installed
-   in its site-packages (its dist-info, read without running it)."
-  (= sites (+ (glob.glob (osp.join (glob.escape prefix) "lib" "python*" "site-packages"))
-              [(osp.join prefix "Lib" "site-packages")]))
-  (return (any (True for _ in (importlib.metadata.distributions :name "lispython"
-                                                                :path sites)))))
+   in its own site-packages (its dist-info, read without running it).  A
+   venv with include-system-site-packages may inherit a lispy, which the
+   view's lent one then shadows: the same role, since this process's lispy
+   compiled the view's code."
+  (return (any (True for _ in (importlib.metadata.distributions
+                                :name "lispython" :path (_venv-site-packages prefix))))))
 
 (def process-environment []
   "This process's environment, whose lispy compiled the view."
@@ -2125,13 +2161,6 @@
 
   (def __repr__ [self]
     (return f"ViewRoot({self.path!r})")))
-
-(def _environment-of [view-root]
-  "The environment of view-root: a ViewRoot's own, this process's for a
-   bare path (a config written for a view of no particular project)."
-  (return (ife (isinstance view-root ViewRoot)
-               (.environment view-root)
-               (process-environment))))
 
 (def view-root-for [project-root :cache-home None]
   "The ViewRoot of project-root under $XDG_CACHE_HOME (default ~/.cache),
@@ -3684,8 +3713,8 @@
    its view directory or file as root,
    its search paths as extraPaths, which replace the top-level ones for
    it; pyright searches an environment's root before its extraPaths, and
-   takes the first environment whose root holds the file), and the view
-   root's environment (_environment-of).  pyright's config has no
+   takes the first environment whose root holds the file), and the
+   project's environment (project-environment).  pyright's config has no
    interpreter path; it takes a virtualenv as venvPath (its parent) and
    venv (its name), so a base interpreter is left to the backend's own
    discovery and to ViewRoot.python, sent as python.pythonPath.  A view
@@ -3694,7 +3723,7 @@
   (_refuse-overlap project-root view-root)
   (= project-root (osp.abspath project-root))
   (= root (osp.abspath (os.fspath view-root)))
-  (= env (_environment-of view-root))
+  (= env (project-environment project-root))
   ;; Every server of the project shares the view root: two run with
   ;; different pythonDiagnostics, the last to write decides its checking.
   (= config (_rule-settings project-root check-types))
@@ -3906,7 +3935,7 @@
   "Write view-root's pyrefly.toml when it changed: the project's rule
    settings (_pyrefly-rule-settings; check-types false turns checking off),
    the default search paths, and python as python-interpreter-path (default
-   the interpreter of the view root's environment, _environment-of), since
+   the interpreter of the project's environment, project-environment), since
    pyrefly otherwise queries the python3 on PATH for its site-packages.  A
    pyrefly.toml wins over a pyrightconfig.json in the same directory.
    check, when given, is called with new TOML text and answers why pyrefly
@@ -3940,7 +3969,7 @@
   (= project-root (osp.abspath project-root))
   (= root (osp.abspath (os.fspath view-root)))
   (= [source project reason unreadable] (_project-pyrefly-config project-root))
-  (= env (_environment-of view-root))
+  (= env (project-environment project-root))
   (= interpreter (ife (is python None) env.python python))
   ;; pyrefly looks in search-path before the directory of its config, where
   ;; pyright looks in its execution root first: each list leads with its
@@ -4053,8 +4082,8 @@
 
 (def write-ty-config [project-root view-root :environments None
                       :file-environments None :check-types True]
-  "Write view-root's ty.toml when it changed: the view root's environment
-   (_environment-of: its virtualenv directory, else its interpreter) as
+  "Write view-root's ty.toml when it changed: the project's environment
+   (project-environment: its virtualenv directory, else its interpreter) as
    python, whose site-packages ty searches after the stdlib, as `python`
    does; every default search path (_search-paths) as root, in its order
    (the view counterparts, then the real directories), with no
@@ -4081,7 +4110,7 @@
   (_refuse-overlap project-root view-root)
   (= project-root (osp.abspath project-root))
   (= root (osp.abspath (os.fspath view-root)))
-  (= env (_environment-of view-root))
+  (= env (project-environment project-root))
   (= environment {"python" (or env.prefix env.python)
                   "root" (_search-paths project-root root
                                         (default-search-dirs project-root)

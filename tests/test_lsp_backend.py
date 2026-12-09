@@ -38,6 +38,7 @@ from tests.lsp_backends import (
     REAL_BACKENDS,
     SEARCH_ENVIRONMENT_BACKENDS,
 )
+from tests.utils import venv_layout, venv_version
 
 backend = importlib.import_module("lispy.lsp.backend")
 pv = importlib.import_module("lispy.lsp.python_view")
@@ -700,9 +701,10 @@ def test_backend_is_told_the_interpreter(project, tmp_path, fake_argv):
     # interpreter it finds on PATH, not this project's; or it gets this
     # process's interpreter where the project has its own .venv.
     env_dir = project / ".venv"
-    (env_dir / "bin").mkdir(parents=True)
-    (env_dir / "bin" / "python").write_text("")
-    (env_dir / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    interpreter, _ = venv_layout(env_dir)
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("")
+    (env_dir / "pyvenv.cfg").write_text("home = /usr/bin\n" + venv_version())
     client, hover = fake_client(project, tmp_path, fake_argv)
 
     async def scenario():
@@ -712,7 +714,7 @@ def test_backend_is_told_the_interpreter(project, tmp_path, fake_argv):
             await client.shutdown()
 
     python, other = run_bounded(scenario())
-    assert python["pythonPath"] == str(env_dir / "bin" / "python")
+    assert python["pythonPath"] == str(interpreter)
     assert other == {}
 
 
@@ -3580,7 +3582,8 @@ def project_venv_site(project):
     """Make project/.venv a real virtualenv of this process's base Python,
     with no pip and no lispython, and return its site-packages."""
     venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(project / ".venv")
-    [site] = (project / ".venv").glob("lib/python*/site-packages")
+    _, site = venv_layout(project / ".venv")
+    assert site.is_dir(), site
     return site
 
 
