@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import lispy  # noqa: F401  (registers the .lpy importer)
+import lispy  # registers the .lpy importer
 from lispy.core import nodes, parser
 from lispy.core.importer import lpy_cache_path, package_root, renames_modules_p
 
@@ -60,6 +60,24 @@ def view_of(src):
     view = pv.compile_view(src)
     assert view is not None
     return view
+
+
+def fake_venv(project, lispython=False):
+    """Make project/.venv look like a virtualenv (pyvenv.cfg, an interpreter
+    file, a site-packages, with a lispython dist-info when lispython) and
+    return its interpreter's path; nothing in it runs."""
+    venv = project / ".venv"
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("")
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    site = venv / "lib" / "python3.99" / "site-packages"
+    site.mkdir(parents=True, exist_ok=True)
+    if lispython:
+        info = site / "lispython-0.1.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text("Name: lispython\nVersion: 0.1\n")
+    return python
 
 
 class TestNames:
@@ -2947,6 +2965,10 @@ class TestShadows:
         expected = tmp_path / "c" / "lispython" / "lsp-view" / digest
         assert os.fspath(root) == str(expected)
         assert root.python == sys.executable
+        # A .venv made after the server started is the backend's
+        # interpreter from then on, as for `python`, ty, pyright, pyrefly.
+        fake_venv(project)
+        assert root.python == str(link / ".venv" / "bin" / "python")
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "x"))
         assert os.fspath(pv.view_root_for(str(project))).startswith(
             str(tmp_path / "x" / "lispython")
@@ -3068,7 +3090,9 @@ class TestShadows:
             # with no annotations; string escapes are the reader's.
             "typeCheckingMode": "standard",
             "reportInvalidStringEscapeSequence": "none",
-            "extraPaths": [str(root), str(project), str(site)],
+            # Never a site-packages: pyright searches extraPaths before the
+            # stdlib, which a backport (pathlib) would then hide.
+            "extraPaths": [str(root), str(project)],
             "venvPath": "/envs",
             "venv": "my-venv",
         }
@@ -3080,6 +3104,50 @@ class TestShadows:
         assert "venv" not in json.loads(
             open(pv.write_pyright_config(str(project), str(root))).read()
         )
+
+    def test_every_backend_takes_the_projects_venv_as_its_environment(self, tmp_path):
+        # Defects: a backend is given this process's environment instead of
+        # the project's .venv, which `python`, ty, pyright and pyrefly each
+        # use; the .venv's site-packages is listed as a search path, which
+        # every backend searches before the stdlib, so a backport (pathlib)
+        # hides the stdlib module; the view's own lispy imports (a defmacro
+        # scope's) are unresolved when the .venv has no lispython, or this
+        # process's whole site-packages is searched to resolve them; the
+        # shadow sweep removes the link to lispy; or it stays lent once the
+        # .venv has its own lispython.
+        project = tmp_path / "project"
+        project.mkdir()
+        python = fake_venv(project)
+        view_root = pv.view_root_for(str(project), cache_home=str(tmp_path / "c"))
+        root = pathlib.Path(view_root.path)
+        lent = [str(root), str(project), str(root / ".lispy")]
+        with open(pv.write_pyright_config(str(project), view_root)) as f:
+            pyright = json.load(f)
+        assert (pyright["venvPath"], pyright["venv"]) == (str(project), ".venv")
+        assert pyright["extraPaths"] == lent
+
+        def toml(path):
+            with open(path, "rb") as f:
+                return tomllib.load(f)
+
+        pyrefly = toml(pv.write_pyrefly_config(str(project), view_root))
+        assert pyrefly["python-interpreter-path"] == str(python)
+        assert pyrefly["search-path"] == lent
+        ty = toml(pv.write_ty_config(str(project), view_root))["environment"]
+        assert ty["python"] == str(project / ".venv")
+        assert ty["root"] == lent
+        link = root / ".lispy" / "lispy"
+        assert (link / "core" / "builtins.py").samefile(
+            pathlib.Path(lispy.__file__).parent / "core" / "builtins.py"
+        )
+        (project / "m.lpy").write_text("(= x 1)\n")
+        pv.write_shadows(str(project), view_root)
+        assert link.is_symlink()
+        # The .venv's own lispython answers its imports, as at runtime.
+        fake_venv(project, lispython=True)
+        ty = toml(pv.write_ty_config(str(project), view_root))["environment"]
+        assert ty["root"] == [str(root), str(project)]
+        assert not (root / ".lispy").exists()
 
     def pyrefly_config(self, project, root, **settings):
         path = pv.write_pyrefly_config(str(project), str(root), **settings)
@@ -3187,14 +3255,11 @@ class TestShadows:
 
     def test_pyrefly_search_path_is_pyrights(self, tmp_path):
         # Defect: the two backends' search paths drift apart, so a module
-        # one resolves (a shadowed src package, a .venv package) the other
-        # does not.  Each list leads with its config's own directory, which
-        # pyright searches first as its execution root and pyrefly only
-        # after search-path.
+        # one resolves (a shadowed src package) the other does not.  Each
+        # list leads with its config's own directory, which pyright searches
+        # first as its execution root and pyrefly only after search-path.
         project, root = tmp_path / "project", tmp_path / "view"
         self.write(project / "src" / "pkg" / "__init__.py", "")
-        site = project / ".venv" / "lib" / "python3.99" / "site-packages"
-        site.mkdir(parents=True)
         tools = str(project / "my-tools")
         dirs = (tools, str(project / "src"), str(tmp_path))
         search = {"environments": {tools: dirs, str(tmp_path): (str(tmp_path),)}}
@@ -3206,7 +3271,6 @@ class TestShadows:
             str(root / "src"),
             str(project),
             str(project / "src"),
-            str(site),
         ]
         assert config["executionEnvironments"] == [
             {
@@ -3216,7 +3280,6 @@ class TestShadows:
                     str(root / "src"),
                     tools,
                     str(project / "src"),
-                    str(site),
                 ],
             }
         ]
@@ -3259,7 +3322,9 @@ class TestShadows:
         with open(path, "rb") as f:
             return tomllib.load(f)
 
-    def test_ty_config_takes_the_projects_severities_never_its_paths(self, tmp_path):
+    def test_ty_config_takes_the_projects_severities_never_its_paths(
+        self, tmp_path, monkeypatch
+    ):
         # Defects: the project's rule severities never reach ty; a path or
         # another table (environment, src, overrides) is copied, so ty reads
         # the project's directories instead of the view's; a severity ty
@@ -3283,9 +3348,12 @@ class TestShadows:
             "[[overrides]]\n"
             'include = ["tests/**"]\n'
         )
+        # A bare view root path: this process's virtualenv, by its directory.
+        monkeypatch.setattr(sys, "prefix", "/envs/my-venv")
+        monkeypatch.setattr(sys, "base_prefix", "/usr")
         assert self.ty_config(project, root) == {
             "environment": {
-                "python": sys.executable,
+                "python": "/envs/my-venv",
                 "root": [str(root), str(project)],
                 "extra-paths": [],
             },
@@ -3363,18 +3431,16 @@ class TestShadows:
             os.path.join(view_pkg, "a.py"),
         ]
 
-    def test_ty_searches_every_path_as_a_root_site_packages_last(self, tmp_path):
+    def test_ty_searches_every_path_as_a_root(self, tmp_path):
         # Defects: the view root is no ty root (root = []), so ty's own
         # lookup in a script's directory, which applies only to a file under
         # a root and under no extra-path, is off and a script's sibling
         # import is unresolved; or a path is an extra-path, which ty
-        # searches before every root, so a real .py beats its view shadow or
-        # a site-packages module the project's own.
+        # searches before every root, so a real .py beats its view shadow.
         project, root = tmp_path / "project", tmp_path / "view"
-        site = project / ".venv" / "lib" / "python3.99" / "site-packages"
-        site.mkdir(parents=True)
+        project.mkdir()
         environment = self.ty_config(project, root)["environment"]
-        assert environment["root"] == [str(root), str(project), str(site)]
+        assert environment["root"] == [str(root), str(project)]
         assert environment["extra-paths"] == []
 
     def test_a_refused_pyrefly_config_keeps_the_views_own_settings(
