@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from pygls.lsp.client import LanguageClient
 import lispy  # noqa: F401  (registers the .lpy importer)
 from tests.lsp_backends import (
     EXACT_SEARCH_BACKENDS,
+    ONE_PROJECT_BACKENDS,
     REAL_BACKENDS,
     SEARCH_ENVIRONMENT_BACKENDS,
 )
@@ -1512,6 +1514,36 @@ def test_real_backend_follows_a_config_a_save_changed(project, tmp_path, name):
     assert after == [lsp.DiagnosticSeverity.Error]
 
 
+# A name a backend quotes in a diagnostic message: ty and pyrefly in
+# backticks, basedpyright in double quotes.  A quoted path (pyrefly's config
+# and search paths) holds a `/`, so it is never one.
+QUOTED_NAME = re.compile(r"`([A-Za-z_][\w.]*)`|\"([A-Za-z_][\w.]*)\"")
+
+
+def naming(found, *names):
+    """The messages of found that quote one of names, alone or as a part of
+    a dotted name.  ⚠️ Never match a name anywhere in a message, because an
+    unresolved import's message lists the search paths, whose text is the
+    checkout's and the test's tmp path."""
+    wanted = set(names)
+    return [
+        message
+        for message in found
+        if any(
+            wanted.intersection((match[0] or match[1]).split("."))
+            for match in QUOTED_NAME.findall(message)
+        )
+    ]
+
+
+def unresolved_besides_nowhere(found, module):
+    """The messages of found naming module, past the positive control's
+    report of its missing attribute `nowhere`."""
+    return [
+        message for message in naming(found, module) if not naming([message], "nowhere")
+    ]
+
+
 def script_directory_diagnostics(project, tmp_path, name, settled):
     """The backend's messages for main.lpy and scripts/x.lpy of a project
     whose root and scripts/ each hold a utils.py, and scripts/ a helper.py,
@@ -1575,9 +1607,9 @@ def test_real_backend_never_searches_a_script_directory_for_a_root_module(
         project,
         tmp_path,
         name,
-        lambda main, script: main is not None and any("helper" in m for m in main),
+        lambda main, script: main is not None and naming(main, "helper"),
     )
-    assert main_found is not None and any("helper" in m for m in main_found)
+    assert main_found is not None and naming(main_found, "helper")
 
 
 # Not ty: the root utils.py, a search path, wins over scripts/utils.py beside
@@ -1595,13 +1627,11 @@ def test_real_backend_searches_a_script_directory_first_for_its_files(
         name,
         # Positive control: the error the right resolution gives
         # (scripts/utils has no only_in_root).
-        lambda main, script: (
-            script is not None and any("only_in_root" in m for m in script)
-        ),
+        lambda main, script: script is not None and naming(script, "only_in_root"),
     )
     assert script_found is not None
-    assert any("only_in_root" in m for m in script_found)
-    assert not any("only_in_scripts" in m for m in script_found)
+    assert naming(script_found, "only_in_root")
+    assert not naming(script_found, "only_in_scripts")
 
 
 def test_a_save_that_adds_or_drops_a_search_environment_tells_the_backend(
@@ -1642,6 +1672,70 @@ def test_a_save_that_adds_or_drops_a_search_environment_tells_the_backend(
     run_bounded(client.saved((project / "main.lpy").as_uri()))
     assert not nested.exists()
     assert config_events() == {(nested.as_uri(), lsp.FileChangeType.Deleted)}
+
+
+def test_a_stale_sweeps_configs_never_undo_a_later_sweeps(project, tmp_path):
+    # Defect: a save's config texts are read after its sweep released the
+    # sweep lock, so a read taken before a later sweep wrote scripts/'s
+    # nested pyrefly.toml is applied after that sweep's: the backend, told
+    # the file was written, is then told it was deleted.
+    client = backend.BackendClient(
+        view_root(project, tmp_path), ["unused"], name="pyrefly"
+    )
+    sent = []
+    client.state = "running"
+    client.process = SimpleNamespace(returncode=None)
+    client._client = SimpleNamespace(workspace_did_change_watched_files=sent.append)
+    nested = pathlib.Path(client.view_root.path) / "scripts" / pv.PYREFLY_CONFIG
+    script = project / "scripts" / "x.lpy"
+    read_configs = client._read_configs
+    first_read = threading.Event()
+    release = threading.Event()
+    reads = []
+    # Fails a stalled test only; no step waits on time to order the saves.
+    stall = 20
+
+    def held_read():
+        # The first read is held, its texts already taken, until the later
+        # save has run as far as it can: done, or waiting for the sweep lock.
+        texts = read_configs()
+        reads.append(texts)
+        if len(reads) == 1:
+            first_read.set()
+            assert release.wait(stall), "the later save never ran"
+        return texts
+
+    client._read_configs = held_read
+
+    async def until(done):
+        deadline = asyncio.get_running_loop().time() + stall
+        while not done():
+            assert asyncio.get_running_loop().time() < deadline, "stalled"
+            await asyncio.sleep(0.01)
+
+    async def scenario():
+        earlier = asyncio.ensure_future(client.saved((project / "main.lpy").as_uri()))
+        await until(first_read.is_set)
+        script.parent.mkdir()
+        script.write_text("(= x 1)\n")
+        later = asyncio.ensure_future(client.saved(script.as_uri()))
+        await until(lambda: later.done() or client._sweeps_waiting > 0)
+        release.set()
+        await later
+        await earlier
+
+    run_bounded(scenario(), timeout=60)
+    assert nested.is_file()
+    told = [
+        change.type
+        for params in sent
+        for change in params.changes
+        if change.uri == nested.as_uri()
+    ]
+    assert told and set(told) <= {
+        lsp.FileChangeType.Changed,
+        lsp.FileChangeType.Created,
+    }, told
 
 
 def unsaved_script_backends(project, tmp_path):
@@ -2363,7 +2457,7 @@ def test_real_backend_resolves_a_sibling_in_a_script_directory_linked_out(
             client.push_buffer(uri, source, view)
             deadline = asyncio.get_running_loop().time() + 30
             # The positive control: sib resolved, so its missing attribute.
-            while not any("nowhere" in m for m in messages() or []):
+            while not naming(messages() or [], "nowhere"):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -2377,8 +2471,8 @@ def test_real_backend_resolves_a_sibling_in_a_script_directory_linked_out(
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
-    assert found is not None and any("nowhere" in m for m in found), found
-    assert not any("sib" in m and "nowhere" not in m for m in found), found
+    assert found is not None and naming(found, "nowhere"), found
+    assert not unresolved_besides_nowhere(found, "sib"), found
 
 
 def test_a_script_file_linked_out_searches_its_real_directory(tmp_path):
@@ -3320,7 +3414,7 @@ def test_real_backend_resolves_an_import_of_a_root_script_linked_out(tmp_path, n
             client.push_buffer(uri, source, view)
             deadline = asyncio.get_running_loop().time() + 30
             # The positive control: helper resolved, so its missing attribute.
-            while not any("nowhere" in m for m in messages() or []):
+            while not naming(messages() or [], "nowhere"):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -3334,8 +3428,8 @@ def test_real_backend_resolves_an_import_of_a_root_script_linked_out(tmp_path, n
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
-    assert found is not None and any("nowhere" in m for m in found), found
-    assert not any("helper" in m and "nowhere" not in m for m in found), found
+    assert found is not None and naming(found, "nowhere"), found
+    assert not unresolved_besides_nowhere(found, "helper"), found
 
 
 # Not ty: it looks beside the link, not the real file (TASK-1737, case c).
@@ -3371,7 +3465,7 @@ def test_real_backend_resolves_an_lpy_sibling_of_a_script_linked_out(tmp_path, n
             client.push_buffer(uri, source, view)
             deadline = asyncio.get_running_loop().time() + 30
             # The positive control: sib resolved, so its missing attribute.
-            while not any("nowhere" in m for m in messages() or []):
+            while not naming(messages() or [], "nowhere"):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -3385,8 +3479,8 @@ def test_real_backend_resolves_an_lpy_sibling_of_a_script_linked_out(tmp_path, n
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
-    assert found is not None and any("nowhere" in m for m in found), found
-    assert not any("sib" in m and "nowhere" not in m for m in found), found
+    assert found is not None and naming(found, "nowhere"), found
+    assert not unresolved_besides_nowhere(found, "sib"), found
 
 
 @pytest.mark.parametrize("absolute", [True, False])
@@ -3458,7 +3552,7 @@ def test_real_backend_resolves_a_file_link_scripts_own_import(tmp_path, name):
             client.push_buffer(uri, source, view)
             deadline = asyncio.get_running_loop().time() + 30
             # The positive control: helper resolved, so its missing attribute.
-            while not any("nowhere" in m for m in messages() or []):
+            while not naming(messages() or [], "nowhere"):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -3472,8 +3566,8 @@ def test_real_backend_resolves_a_file_link_scripts_own_import(tmp_path, name):
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
-    assert found is not None and any("nowhere" in m for m in found), found
-    assert not any("helper" in m and "nowhere" not in m for m in found), found
+    assert found is not None and naming(found, "nowhere"), found
+    assert not unresolved_besides_nowhere(found, "helper"), found
 
 
 @pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
@@ -3508,7 +3602,7 @@ def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, 
             client.push_buffer(uri, source, view)
             deadline = asyncio.get_running_loop().time() + 30
             # The positive control: utils resolved, so its missing attribute.
-            while not any("nowhere" in m for m in messages() or []):
+            while not naming(messages() or [], "nowhere"):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
                 if left <= 0:
@@ -3522,8 +3616,61 @@ def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, 
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
-    assert found is not None and any("nowhere" in m for m in found), found
-    assert not any("only_in_project" in m for m in found), found
+    assert found is not None and naming(found, "nowhere"), found
+    assert not naming(found, "only_in_project"), found
+
+
+@pytest.mark.parametrize("name", list(ONE_PROJECT_BACKENDS))
+def test_real_backend_takes_a_packages_src_module_over_a_root_one(tmp_path, name):
+    # Defect: the search list puts the project root's real directory before
+    # view/src (each dir's view, then its real path), and ty's one project
+    # reads that default list for every file, so the root helper.py answers
+    # src/pkg/m.lpy's (import helper), where `python -m pkg.m` from src
+    # imports src/helper.py.
+    argv = backend.backend_argv(name)
+    if argv is None:
+        pytest.skip(f"{name} is not installed (its lsp extra)")
+    proj = tmp_path / "proj"
+    pkg = proj / "src" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (proj / "helper.py").write_text("only_in_root = 1\n")
+    (proj / "src" / "helper.py").write_text("only_in_src = 1\n")
+    source = "(import helper)\n(print helper.only-in-src helper.nowhere)\n"
+    (pkg / "m.lpy").write_text(source)
+    client = backend.BackendClient(view_root(proj, tmp_path), argv, name=name)
+    uri = (pkg / "m.lpy").as_uri()
+    view = pv.compile_view(source)
+
+    def messages():
+        found = client.diagnostics_for(uri, view.text)
+        return None if found is None else [d.message for d, _ in found]
+
+    async def scenario():
+        try:
+            client.open_document(uri)
+            await client.request(
+                lsp.TEXT_DOCUMENT_HOVER, hover_params(client.backend_uri(uri))
+            )
+            client.push_buffer(uri, source, view)
+            deadline = asyncio.get_running_loop().time() + 30
+            # The positive control: helper resolved, so its missing attribute.
+            while not naming(messages() or [], "nowhere"):
+                heard.clear()
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(heard.wait(), left)
+            return messages()
+        finally:
+            await client.shutdown()
+
+    heard = asyncio.Event()
+    client.on_diagnostics = lambda lpy_uri: heard.set()
+    found = run_bounded(scenario(), timeout=90)
+    assert found is not None and naming(found, "nowhere"), found
+    assert not naming(found, "only_in_src"), found
 
 
 def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):
@@ -3630,10 +3777,10 @@ def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     def settled():
         # Positive control: the module no directory holds is reported.
         found = messages(script, view.text) or []
-        return any("no_such_module" in m for m in found) and not unresolved(found)
+        return naming(found, "no_such_module_anywhere") and not unresolved(found)
 
     def unresolved(found):
-        return [m for m in found if sibling in m or "util" in m]
+        return naming(found, sibling, "util")
 
     async def scenario():
         try:
@@ -3658,7 +3805,7 @@ def test_real_backend_resolves_a_sibling_of_a_script_opened_unsaved(
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
     found = run_bounded(scenario(), timeout=90)
-    assert found is not None and any("no_such_module" in m for m in found)
+    assert found is not None and naming(found, "no_such_module_anywhere")
     assert unresolved(found) == []
 
 

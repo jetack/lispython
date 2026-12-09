@@ -730,14 +730,24 @@
     (return {path (read-quietly path)
              for path in (config-files self.view-root (config-file self.name))}))
 
+  (def _prepare-and-read [self open-paths]
+    "_prepare-view-root, then the config files it left (_read-configs), in
+     one thread call, so the texts are the ones this sweep wrote."
+    (= sweep (._prepare-view-root self open-paths))
+    (return (, sweep (._read-configs self))))
+
   (async-def _sweep-view-root [self :start False]
     "_prepare-view-root in a thread, holding _sweep-lock, over the open
      documents' paths, read on the loop once the lock is taken, since
-     open-document and close-document change them there; its ShadowSweep,
-     or None once shutdown came first: a sweep it cancelled released the
-     lock while its thread may still write, and a closed client's view
-     root may be a new client's.  start: the start's own sweep, which
-     clears _start-unswept once it holds the lock."
+     open-document and close-document change them there; (its ShadowSweep,
+     the config texts it left), or None once shutdown came first: a sweep
+     it cancelled released the lock while its thread may still write, and
+     a closed client's view root may be a new client's.  The texts are read
+     under the lock, and every caller applies them with no await between
+     this return and the application (_spawn, file-saved, saved), so the
+     lock alone orders them: no later sweep runs before they are applied.
+     start: the start's own sweep, which clears _start-unswept once it
+     holds the lock."
     (+= self._sweeps-waiting 1)
     (try
       (await (.acquire self._sweep-lock))
@@ -749,14 +759,15 @@
       (if (== self.state "closed")
           (return None))
       (= open-paths (list (.values self._open-paths)))
-      (return (await (asyncio.to-thread self._prepare-view-root open-paths)))
+      (return (await (asyncio.to-thread self._prepare-and-read open-paths)))
       (finally
         (.release self._sweep-lock))))
 
   (async-def _spawn [self]
-    (if (is (await (._sweep-view-root self :start True)) None)
+    (= swept (await (._sweep-view-root self :start True)))
+    (if (is swept None)
         (raise (RuntimeError "shut down while starting")))
-    (= self._config-texts (await (asyncio.to-thread self._read-configs)))
+    (= [_ self._config-texts] swept)
     (= self._docs {})
     (= self._kept {})
     (= root (os.fspath self.view-root))
@@ -1182,15 +1193,17 @@
      file it removed as Deleted.  While a start is in progress the saves
      are recorded instead and replayed once it runs (_replay-saves),
      because its sweep may have read the disk before them; with neither, a
-     no-op, since the next start sweeps."
+     no-op, since the next start sweeps.  Returns what _sweep-view-root
+     returned, or None when it swept nothing."
     (if (not self.running)
         (do (if self.starting
                 (do (.update self._saved-while-starting lpy-uris)
                     (= self._replay-due True)))
-            (return)))
-    (= sweep (await (._sweep-view-root self)))
-    (if (is sweep None)
-        (return))
+            (return None)))
+    (= swept (await (._sweep-view-root self)))
+    (if (is swept None)
+        (return None))
+    (= sweep (sub swept 0))
     (= changed [(.as-uri (pathlib.Path path)) for path in sweep.written])
     (for lpy-uri in lpy-uris
       (= uri (.backend-uri self lpy-uri))
@@ -1211,7 +1224,8 @@
         (do (.workspace-did-change-watched-files self._client
               (lsp.DidChangeWatchedFilesParams :changes changes))
             ;; On the loop: the thread's work ended at the await above.
-            (._tell-input-changed self None))))
+            (._tell-input-changed self None)))
+    (return swept))
 
   (async-def saved [self *lpy-uris]
     "Documents lpy-uris were saved: file-saved, then, when that changed the
@@ -1220,11 +1234,14 @@
      running backend reads its config at start and when told a file
      changed, then republishes its open documents; it never re-reads it on
      its own.  A save during a start is replayed through here once it runs
-     (_replay-saves)."
-    (await (.file-saved self *lpy-uris))
-    (if (not self.running)
+     (_replay-saves).  The texts are those the sweep read under its lock.
+     ⚠️ Never await between file-saved's return and their application,
+     because a later sweep would then apply first and these stale texts
+     would undo it (_sweep-view-root)."
+    (= swept (await (.file-saved self *lpy-uris)))
+    (if (or (is swept None) (not self.running))
         (return))
-    (= texts (await (asyncio.to-thread self._read-configs)))
+    (= [_ texts] swept)
     (= known self._config-texts)
     (= changes (+ [(lsp.FileEvent :uri (.as-uri (pathlib.Path path))
                                   :type lsp.FileChangeType.Changed)

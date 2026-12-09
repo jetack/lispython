@@ -27,6 +27,12 @@ SEARCH_ENVIRONMENT_BACKENDS = ("ty", "basedpyright", "pyrefly")
 # or of a file-link script's real directory, runs on these.
 EXACT_SEARCH_BACKENDS = ("basedpyright", "pyrefly")
 
+# Those that run the view as one project searching the default list
+# (_search-paths) for every file, where the others give a package under src
+# the src environment's own list: a test of the default list's order runs
+# on these.
+ONE_PROJECT_BACKENDS = ("ty",)
+
 # The marker of a test that runs once, on the default backend.
 ONCE_MARKER = "lsp_backend_once"
 
