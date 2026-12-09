@@ -1644,6 +1644,70 @@ def test_a_save_that_adds_or_drops_a_search_environment_tells_the_backend(
     assert config_events() == {(nested.as_uri(), lsp.FileChangeType.Deleted)}
 
 
+def test_a_stale_sweeps_configs_never_undo_a_later_sweeps(project, tmp_path):
+    # Defect: a save's config texts are read after its sweep released the
+    # sweep lock, so a read taken before a later sweep wrote scripts/'s
+    # nested pyrefly.toml is applied after that sweep's: the backend, told
+    # the file was written, is then told it was deleted.
+    client = backend.BackendClient(
+        view_root(project, tmp_path), ["unused"], name="pyrefly"
+    )
+    sent = []
+    client.state = "running"
+    client.process = SimpleNamespace(returncode=None)
+    client._client = SimpleNamespace(workspace_did_change_watched_files=sent.append)
+    nested = pathlib.Path(client.view_root.path) / "scripts" / pv.PYREFLY_CONFIG
+    script = project / "scripts" / "x.lpy"
+    read_configs = client._read_configs
+    first_read = threading.Event()
+    release = threading.Event()
+    reads = []
+    # Fails a stalled test only; no step waits on time to order the saves.
+    stall = 20
+
+    def held_read():
+        # The first read is held, its texts already taken, until the later
+        # save has run as far as it can: done, or waiting for the sweep lock.
+        texts = read_configs()
+        reads.append(texts)
+        if len(reads) == 1:
+            first_read.set()
+            assert release.wait(stall), "the later save never ran"
+        return texts
+
+    client._read_configs = held_read
+
+    async def until(done):
+        deadline = asyncio.get_running_loop().time() + stall
+        while not done():
+            assert asyncio.get_running_loop().time() < deadline, "stalled"
+            await asyncio.sleep(0.01)
+
+    async def scenario():
+        earlier = asyncio.ensure_future(client.saved((project / "main.lpy").as_uri()))
+        await until(first_read.is_set)
+        script.parent.mkdir()
+        script.write_text("(= x 1)\n")
+        later = asyncio.ensure_future(client.saved(script.as_uri()))
+        await until(lambda: later.done() or client._sweeps_waiting > 0)
+        release.set()
+        await later
+        await earlier
+
+    run_bounded(scenario(), timeout=60)
+    assert nested.is_file()
+    told = [
+        change.type
+        for params in sent
+        for change in params.changes
+        if change.uri == nested.as_uri()
+    ]
+    assert told and set(told) <= {
+        lsp.FileChangeType.Changed,
+        lsp.FileChangeType.Created,
+    }, told
+
+
 def unsaved_script_backends(project, tmp_path):
     """Backends over project (the fake backend), with scripts/sibling.py
     and the uris of scripts/y.lpy and scripts/z.lpy, neither on disk."""
