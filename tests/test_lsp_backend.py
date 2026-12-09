@@ -32,6 +32,7 @@ from pygls.lsp.client import LanguageClient
 import lispy  # noqa: F401  (registers the .lpy importer)
 from tests.lsp_backends import (
     EXACT_SEARCH_BACKENDS,
+    ONE_PROJECT_BACKENDS,
     REAL_BACKENDS,
     SEARCH_ENVIRONMENT_BACKENDS,
 )
@@ -3588,6 +3589,59 @@ def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, 
     found = run_bounded(scenario(), timeout=90)
     assert found is not None and any("nowhere" in m for m in found), found
     assert not any("only_in_project" in m for m in found), found
+
+
+@pytest.mark.parametrize("name", list(ONE_PROJECT_BACKENDS))
+def test_real_backend_takes_a_packages_src_module_over_a_root_one(tmp_path, name):
+    # Defect: the search list puts the project root's real directory before
+    # view/src (each dir's view, then its real path), and ty's one project
+    # reads that default list for every file, so the root helper.py answers
+    # src/pkg/m.lpy's (import helper), where `python -m pkg.m` from src
+    # imports src/helper.py.
+    argv = backend.backend_argv(name)
+    if argv is None:
+        pytest.skip(f"{name} is not installed (its lsp extra)")
+    proj = tmp_path / "proj"
+    pkg = proj / "src" / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (proj / "helper.py").write_text("only_in_root = 1\n")
+    (proj / "src" / "helper.py").write_text("only_in_src = 1\n")
+    source = "(import helper)\n(print helper.only-in-src helper.nowhere)\n"
+    (pkg / "m.lpy").write_text(source)
+    client = backend.BackendClient(view_root(proj, tmp_path), argv, name=name)
+    uri = (pkg / "m.lpy").as_uri()
+    view = pv.compile_view(source)
+
+    def messages():
+        found = client.diagnostics_for(uri, view.text)
+        return None if found is None else [d.message for d, _ in found]
+
+    async def scenario():
+        try:
+            client.open_document(uri)
+            await client.request(
+                lsp.TEXT_DOCUMENT_HOVER, hover_params(client.backend_uri(uri))
+            )
+            client.push_buffer(uri, source, view)
+            deadline = asyncio.get_running_loop().time() + 30
+            # The positive control: helper resolved, so its missing attribute.
+            while not any("nowhere" in m for m in messages() or []):
+                heard.clear()
+                left = deadline - asyncio.get_running_loop().time()
+                if left <= 0:
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(heard.wait(), left)
+            return messages()
+        finally:
+            await client.shutdown()
+
+    heard = asyncio.Event()
+    client.on_diagnostics = lambda lpy_uri: heard.set()
+    found = run_bounded(scenario(), timeout=90)
+    assert found is not None and any("nowhere" in m for m in found), found
+    assert not any("only_in_src" in m for m in found), found
 
 
 def test_opens_in_one_new_directory_sweep_once(project, tmp_path, fake_default):

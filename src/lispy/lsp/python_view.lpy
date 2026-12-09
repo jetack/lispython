@@ -3502,6 +3502,11 @@
         (= view-dir (_outside-view project-root root directory)))
     (if (is-not view-dir None)
         (.append views view-dir)))
+  ;; ⚠️ Every view before every real directory, never each dir's view then
+  ;; its real path (the per-dir order): ty's one project reads the default
+  ;; list for every file, and views first keep a package's view/src module
+  ;; ahead of a root module of the same name the view does not link
+  ;; (test_real_backend_takes_a_packages_src_module_over_a_root_one).
   (= paths (+ views
               kept
               (sorted (glob.glob (osp.join project-root ".venv" "lib" "python*"
