@@ -502,10 +502,15 @@ follows [Semantic Versioning](https://semver.org/).
   same where it said "is not a valid Python name". A number token Python
   reads as two (`406E-9.8J`) is "invalid number literal" at the token, where
   it said "invalid syntax".
-- Modules shared one process-wide macro namespace, so whether `inc` worked
-  without a `require` depended on the bytecode cache and one module's
-  `defmacro`s could leak into another. Each module now has its own macro
-  scope, and `defmacro` and `require` bodies expand in their own module.
+- **Breaking:** modules shared one process-wide macro namespace, so whether
+  `inc` worked without a `require` depended on the bytecode cache and one
+  module's `defmacro`s could leak into another. Each module now has its own
+  macro scope, and `defmacro` and `require` bodies expand in their own
+  module. A module that used a macro another module defined, without a
+  `require` of its own, expanded it in 0.6.0 (depending on import order and
+  the bytecode cache); it now compiles the call as a plain function call,
+  which fails when run unless the module binds that name: add the
+  `require`.
 - An imported `.lpy` module is cached in its own `.lpyc` file (beside where
   its `.pyc` would be) with a record of what its compile read: its source,
   the modules its macros came from (and what they required in turn), every

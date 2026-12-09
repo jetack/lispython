@@ -10,9 +10,10 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 
-# The sdist ships tests/ and noxfile.py but not the CI config.
-if not WORKFLOW.is_file():
-    pytest.skip("no .github/workflows/release.yml (sdist)", allow_module_level=True)
+# An unpacked sdist (hatch writes PKG-INFO there; the repo has none) ships
+# tests/ and noxfile.py but not .github/; in a checkout a missing workflow fails.
+if (ROOT / "PKG-INFO").is_file():
+    pytest.skip("an unpacked sdist has no CI config", allow_module_level=True)
 
 
 def _nox_constant(name):
