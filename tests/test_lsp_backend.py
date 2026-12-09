@@ -24,6 +24,7 @@ import textwrap
 import threading
 import time
 import tomllib
+import venv
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +38,7 @@ from tests.lsp_backends import (
     REAL_BACKENDS,
     SEARCH_ENVIRONMENT_BACKENDS,
 )
+from tests.utils import venv_layout, venv_version
 
 backend = importlib.import_module("lispy.lsp.backend")
 pv = importlib.import_module("lispy.lsp.python_view")
@@ -696,7 +698,13 @@ def test_a_cancelled_discard_still_cleans_up(project, tmp_path, fake_argv):
 def test_backend_is_told_the_interpreter(project, tmp_path, fake_argv):
     # Defect: the backend's workspace/configuration request for "python"
     # does not get python.pythonPath, so it resolves imports with whatever
-    # interpreter it finds on PATH, not this project's.
+    # interpreter it finds on PATH, not this project's; or it gets this
+    # process's interpreter where the project has its own .venv.
+    env_dir = project / ".venv"
+    interpreter, _ = venv_layout(env_dir)
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("")
+    (env_dir / "pyvenv.cfg").write_text("home = /usr/bin\n" + venv_version())
     client, hover = fake_client(project, tmp_path, fake_argv)
 
     async def scenario():
@@ -706,7 +714,7 @@ def test_backend_is_told_the_interpreter(project, tmp_path, fake_argv):
             await client.shutdown()
 
     python, other = run_bounded(scenario())
-    assert python["pythonPath"] == client.view_root.python
+    assert python["pythonPath"] == str(interpreter)
     assert other == {}
 
 
@@ -3570,24 +3578,25 @@ def test_real_backend_resolves_a_file_link_scripts_own_import(tmp_path, name):
     assert not unresolved_besides_nowhere(found, "helper"), found
 
 
-@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
-def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, name):
-    # Defect: the project .venv's site-packages is searched before the
-    # project (ty searches extra-paths before every root), so a wheel's
-    # top-level utils.py answers main.lpy's (import utils), where `python
-    # main.py` imports the project's utils.py from sys.path[0].
+def project_venv_site(project):
+    """Make project/.venv a real virtualenv of this process's base Python,
+    with no pip and no lispython, and return its site-packages."""
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(project / ".venv")
+    _, site = venv_layout(project / ".venv")
+    assert site.is_dir(), site
+    return site
+
+
+def settled_main_messages(project, tmp_path, name, source):
+    """The backend name's messages for project/main.lpy holding source,
+    once they quote the positive control `nowhere` or after 30 s (None when
+    the backend never answered)."""
     argv = backend.backend_argv(name)
     if argv is None:
         pytest.skip(f"{name} is not installed (its lsp extra)")
-    proj = tmp_path / "proj"
-    site = proj / ".venv" / "lib" / "python3.99" / "site-packages"
-    site.mkdir(parents=True)
-    (site / "utils.py").write_text("only_in_site = 1\n")
-    (proj / "utils.py").write_text("only_in_project = 1\n")
-    source = "(import utils)\n(print utils.only-in-project utils.nowhere)\n"
-    (proj / "main.lpy").write_text(source)
-    client = backend.BackendClient(view_root(proj, tmp_path), argv, name=name)
-    uri = (proj / "main.lpy").as_uri()
+    (project / "main.lpy").write_text(source)
+    client = backend.BackendClient(view_root(project, tmp_path), argv, name=name)
+    uri = (project / "main.lpy").as_uri()
     view = pv.compile_view(source)
 
     def messages():
@@ -3601,7 +3610,6 @@ def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, 
             )
             client.push_buffer(uri, source, view)
             deadline = asyncio.get_running_loop().time() + 30
-            # The positive control: utils resolved, so its missing attribute.
             while not naming(messages() or [], "nowhere"):
                 heard.clear()
                 left = deadline - asyncio.get_running_loop().time()
@@ -3615,7 +3623,72 @@ def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, 
 
     heard = asyncio.Event()
     client.on_diagnostics = lambda lpy_uri: heard.set()
-    found = run_bounded(scenario(), timeout=90)
+    return run_bounded(scenario(), timeout=90)
+
+
+@pytest.mark.parametrize("name", list(REAL_BACKENDS))
+def test_real_backend_prefers_the_stdlib_to_a_site_packages_module(tmp_path, name):
+    # Defect: the project .venv's site-packages is a search path of the
+    # backend's config, which every backend searches before the stdlib, so
+    # a backport pathlib.py there hides the stdlib's (a false "no member
+    # Path"), where `python main.py` imports the stdlib's; the site-packages
+    # must still resolve what only it holds.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    site = project_venv_site(proj)
+    (site / "pathlib.py").write_text("BACKPORT = 1\n")
+    (site / "onlysite.py").write_text("only_in_site = 1\n")
+    found = settled_main_messages(
+        proj,
+        tmp_path,
+        name,
+        "(import pathlib onlysite)\n"
+        "(print pathlib.Path onlysite.only-in-site onlysite.nowhere)\n",
+    )
+    # The positive control: onlysite resolved, so its missing attribute.
+    assert found is not None and naming(found, "nowhere"), found
+    assert not naming(found, "Path", "pathlib"), found
+    assert not naming(found, "only_in_site"), found
+
+
+@pytest.mark.parametrize("name", list(REAL_BACKENDS))
+def test_real_backend_resolves_lispy_where_the_venv_has_no_lispython(tmp_path, name):
+    # Defect: the backend runs in the project's .venv, which has no
+    # lispython, so the lispy.core.builtins import of every defmacro's
+    # generated scope is a false unresolved import.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    site = project_venv_site(proj)
+    (site / "onlysite.py").write_text("only_in_site = 1\n")
+    found = settled_main_messages(
+        proj,
+        tmp_path,
+        name,
+        "(defmacro twice [x] `(do ~x ~x))\n"
+        "(import onlysite)\n(print onlysite.nowhere)\n",
+    )
+    assert found is not None and naming(found, "nowhere"), found
+    assert not naming(found, "lispy", "builtins"), found
+
+
+@pytest.mark.parametrize("name", list(SEARCH_ENVIRONMENT_BACKENDS))
+def test_real_backend_prefers_a_project_module_to_a_site_packages_one(tmp_path, name):
+    # Defect: the project .venv's site-packages is searched before the
+    # project (ty searches extra-paths before every root), so a wheel's
+    # top-level utils.py answers main.lpy's (import utils), where `python
+    # main.py` imports the project's utils.py from sys.path[0].
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    site = project_venv_site(proj)
+    (site / "utils.py").write_text("only_in_site = 1\n")
+    (proj / "utils.py").write_text("only_in_project = 1\n")
+    found = settled_main_messages(
+        proj,
+        tmp_path,
+        name,
+        "(import utils)\n(print utils.only-in-project utils.nowhere)\n",
+    )
+    # The positive control: utils resolved, so its missing attribute.
     assert found is not None and naming(found, "nowhere"), found
     assert not naming(found, "only_in_project"), found
 
