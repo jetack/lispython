@@ -4,9 +4,16 @@ interpreter or extra cannot be tested locally and missed (or the reverse) in CI.
 import ast
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github/workflows/release.yml"
+
+# An unpacked sdist (hatch writes PKG-INFO there; the repo has none) ships
+# tests/ and noxfile.py but not .github/; in a checkout a missing workflow fails.
+if (ROOT / "PKG-INFO").is_file():
+    pytest.skip("an unpacked sdist has no CI config", allow_module_level=True)
 
 
 def _nox_constant(name):
@@ -24,14 +31,14 @@ def _nox_pythons():
 
 
 def _test_command():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    workflow = yaml.safe_load(WORKFLOW.read_text())
     runs = [s["run"] for s in workflow["jobs"]["test"]["steps"] if "run" in s]
     (command,) = [r.split() for r in runs if "pytest" in r]
     return command
 
 
 def test_workflow_matrix_is_the_noxfile_matrix():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    workflow = yaml.safe_load(WORKFLOW.read_text())
     matrix = workflow["jobs"]["test"]["strategy"]["matrix"]["python"]
     assert matrix == _nox_pythons()
 
