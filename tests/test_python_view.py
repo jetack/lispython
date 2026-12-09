@@ -3211,22 +3211,42 @@ class TestShadows:
         assert ty["root"] == [str(root), str(project)]
         assert "no symlink privilege" in caplog.text
 
-    def test_a_moved_lispy_changes_the_config(self, tmp_path, monkeypatch):
-        # Defect: the link is retargeted at another lispy (another install
-        # sharing the view root) with the config text unchanged, so the
-        # backend, told only of config changes, keeps the old package.
+    def test_two_lispy_installs_share_a_view_root(self, tmp_path, monkeypatch):
+        # Defects: the link is retargeted at another install's lispy with
+        # the config text unchanged, so the backend, told only of config
+        # changes, keeps the old package; one server's config write or
+        # shadow sweep removes the other's live lent lispy, which the other
+        # backend's config still names; or a lent lispy whose package is
+        # gone is never removed.
         project, root = tmp_path / "project", tmp_path / "view"
         fake_venv(project)
-        path = pv.write_ty_config(str(project), str(root))
-        before = pathlib.Path(path).read_text()
+        (project / "m.lpy").write_text("(= x 1)\n")
+        own = pathlib.Path(lispy.__file__).parent
+
+        def write(package):
+            monkeypatch.setattr(pv, "_lispy_package", lambda: str(package))
+            pv.write_shadows(str(project), str(root))
+            text = pathlib.Path(pv.write_ty_config(str(project), str(root))).read_text()
+            return text, tomllib.loads(text)["environment"]["root"][-1]
+
+        def lent():
+            return {
+                os.readlink(entry / "lispy"): str(entry)
+                for entry in (root / ".lispy").iterdir()
+            }
+
+        own_text, own_dir = write(own)
         other = tmp_path / "other" / "lispy"
         other.mkdir(parents=True)
-        monkeypatch.setattr(pv, "_lispy_package", lambda: str(other))
-        assert pathlib.Path(
-            pv.write_ty_config(str(project), str(root))
-        ).read_text() != (before)
-        [lent_dir] = (root / ".lispy").iterdir()
-        assert os.readlink(lent_dir / "lispy") == str(other)
+        other_text, other_dir = write(other)
+        assert other_text != own_text
+        assert lent() == {str(own): own_dir, str(other): other_dir}
+        write(own)
+        assert lent() == {str(own): own_dir, str(other): other_dir}
+        # The other install is gone: its link dangles and goes.
+        other.rmdir()
+        write(own)
+        assert lent() == {str(own): own_dir}
 
     def pyrefly_config(self, project, root, **settings):
         path = pv.write_pyrefly_config(str(project), str(root), **settings)

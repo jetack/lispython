@@ -2197,8 +2197,10 @@
 ;; sharing the view root) changes the config, which the backend is told of
 ;; like any config change.  A link to the package alone, never this
 ;; process's site-packages, which would hide the stdlib as a project's
-;; would.  A dot name, so no project entry maps there (_pruned-p);
-;; _view-own-files reserves the link from the sweep.
+;; would.  Servers of different lispy installs share one view root, each
+;; lending its own digest: an entry is removed only once its link dangles
+;; (_drop-lent).  A dot name, so no project entry maps there (_pruned-p);
+;; _view-own-files reserves the whole directory from the sweep.
 (= _LISPY-DIR ".lispy")
 
 (def _lispy-package []
@@ -2210,24 +2212,29 @@
                  [: None 16]))
   (return (osp.join root _LISPY-DIR digest "lispy")))
 
-(def _drop-lent [root entry]
-  "Remove entry of view root root's _LISPY-DIR: a link or file, or a
-   directory with the link in it, never through a link."
+(def _drop-lent [root entry :live False]
+  "Remove entry of view root root's _LISPY-DIR when it is a real directory
+   holding just a lispy link that dangles (its lispy gone), or with live
+   whatever that link names (this process's own, no longer lent).  Any
+   other entry stays: another server's live lispy, which its backend's
+   config names, or a malformed or non-empty one.  Never through a link."
   (if (or (osp.islink entry) (not (osp.isdir entry)))
-      (return (os.remove entry)))
+      (return))
   (_check-in-root root entry)
   (= link (osp.join entry "lispy"))
-  (if (osp.islink link)
-      (os.remove link))
+  (if (or (!= (os.listdir entry) ["lispy"]) (not (osp.islink link))
+          (and (not live) (osp.exists link)))
+      (return))
+  (os.remove link)
   (os.rmdir entry))
 
 (def _lend-lispy [root lend]
   "Make view root root (its lock held) lend this process's lispy package
-   when lend (_lispy-link), and lend nothing otherwise; every other entry
-   of _LISPY-DIR is removed.  True when the link is in place, which is when
-   a search list may name its directory: a failure (no symlink privilege on
-   Windows, a link out of root, _check-in-root) is logged and lends
-   nothing, as a shadow link's is."
+   when lend (_lispy-link), and lend nothing otherwise, removing every
+   entry of _LISPY-DIR whose link dangles (_drop-lent).  True when the link
+   is in place, which is when a search list may name its directory: a
+   failure (no symlink privilege on Windows, a link out of root,
+   _check-in-root) is logged and lends nothing, as a shadow link's is."
   (= link (_lispy-link root))
   (= own (osp.dirname link))
   (= directory (osp.dirname own))
@@ -2236,11 +2243,15 @@
         (do (_check-in-root root directory)
             (for name in (os.listdir directory)
               (= entry (osp.join directory name))
-              (if (not (and lend (== entry own)))
-                  (_drop-lent root entry)))))
+              (if (!= entry own)
+                  (_drop-lent root entry)
+                  (if (not lend)
+                      (_drop-lent root entry :live True))))))
     (if (not lend)
-        (do (if (osp.lexists directory)
-                (os.rmdir directory))
+        (do (try
+              (os.rmdir directory)
+              (except [OSError]
+                (pass)))
             (return False)))
     (_link-if-changed root link (_lispy-package) [] [])
     (return True)
@@ -3113,13 +3124,15 @@
 (def _sweep-orphans [root shadows links reserved]
   "Remove what under root no current source accounts for: every symlink and
    .py file that is neither a shadow nor a link of this sweep nor one of
-   the view's own (reserved, _view-own-files), every temporary file older
+   the view's own (reserved, _view-own-files) nor below _LISPY-DIR, every
+   temporary file older
    than _TEMP-MAX-AGE, then every directory left empty (bottom up, never
    root).  Other files are never touched.  A directory link is unlinked, never
    followed, and nothing is removed in a directory that leaves root
    (_check-in-root): that one is logged and skipped.  Returns the links and
    .py files removed."
   (= stale-before (- (time.time) _TEMP-MAX-AGE))
+  (= lent-dir (osp.join root _LISPY-DIR))
   (= removed [])
   (for [dirpath dirnames filenames] in (os.walk root :topdown False :followlinks False)
     (for name in (+ dirnames filenames)
@@ -3133,6 +3146,11 @@
           (if (< (. (os.lstat path) st_mtime) stale-before)
               (do (_check-in-root root dirpath)
                   (os.remove path)))
+
+          ;; _LISPY-DIR, whose entries other servers' configs may name
+          ;; (_lend-lispy removes them once they dangle).
+          (below-p path lent-dir)
+          (pass)
 
           (or (osp.islink path) (and (.endswith name ".py") (osp.isfile path)))
           (do (_check-in-root root dirpath)
@@ -3709,14 +3727,15 @@
 (def _view-own-files [project-root root environments]
   "The view's own files, which no shadow writer links over or removes: the
    view root's (_ROOT-FILES), its directory of outside shadows
-   (_OUTSIDE-DIR), its link to this process's lispy (_LISPY-DIR, which
-   only the config writers make and remove, _lend-lispy), and the nested
+   (_OUTSIDE-DIR), its directory of lent lispy links (_LISPY-DIR, which
+   only the config writers change, _lend-lispy, and the orphan sweep
+   leaves whole), and the nested
    pyrefly.toml of each search environment
    (search-environments), which a project file of that name in an
    overlaid package (a project inside a package overlays the project root)
    would otherwise replace."
   (return (frozenset (+ [(osp.join root name) for name in _ROOT-FILES]
-                        [(osp.join root _OUTSIDE-DIR) (_lispy-link root)]
+                        [(osp.join root _OUTSIDE-DIR) (osp.join root _LISPY-DIR)]
                         [(osp.join view-dir PYREFLY-CONFIG)
                          for [view-dir _] in (search-environments project-root root
                                                                   environments)]))))
